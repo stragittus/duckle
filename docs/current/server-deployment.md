@@ -79,15 +79,21 @@ Wait for this line:
 
 ```text
 duckle-runner: NOT SET UP. This console is reachable on 0.0.0.0 and has no
-accounts, so for the next 15 minutes anyone who can reach it can claim it
-and become its administrator.
+accounts, so for the next 15 minutes it can be claimed by someone holding the
+setup code below. Open it now and finish setup, or stop it and start again
+with DUCKLE_CONSOLE_TOKEN set.
+
+    setup code: 9f3c...
+
+Anyone who can read this line can take administrator. It is new every time
+the server starts, and it is never written to disk.
 ```
 
-That line is how you know it worked.
+That is how you know it worked. Keep the setup code to hand: Step 5 asks for it.
 
 > **The one thing that catches people out.** It must be `--host 0.0.0.0`, not `127.0.0.1`. A server that only answers on loopback is treated as already yours, replies `410` to setup, and can never be claimed from the studio. You still *connect* to `127.0.0.1` in the next step; only the bind address matters.
 
-> **You have fifteen minutes.** During that window anyone who can reach the port can claim it, which is the price of setting up from a wizard instead of a shell. If you run over, stop the server and start it again to reopen the window.
+> **You have fifteen minutes.** During that window whoever holds the setup code can claim the server, so treat the terminal's output as a secret. If you run over, stop the server and start it again: the window reopens with a new code.
 
 ---
 
@@ -106,7 +112,7 @@ The studio asks the server what it is. You should see **"Nobody administers this
 
 ### Step 5. Claim it
 
-Type your name and press **Claim it**.
+Type your name and the **setup code** from the terminal, and press **Claim it**.
 
 * The studio ends on **"Connected to prod"**.
 * The terminal logs `claimed by '<you>'; setup is closed`.
@@ -245,6 +251,8 @@ Open `http://127.0.0.1:8095` and sign in with that token.
 | `admin` | All of the above, plus deploy pipelines and manage people |
 
 The split follows what an action can destroy rather than which screen it lives on. It is why **deploying needs `admin` while switching a schedule on needs `operator`**: shipping code to a host and deciding when trusted code runs are different sizes of decision.
+
+The web editor (`duckle-runner web`, the Docker image) draws its line at what the page hands the server. An operator opens pipelines and runs them as they are saved: the server runs the saved file, never the page's copy. Writing the workspace's files, schedules or plans, and anything that runs or connects to what the page sends (an edited pipeline, Autodetect, Browse, a live drift check, an agent swarm, pipeline code over MCP) needs `admin`. On the console, switching a schedule on stays an operator's.
 
 ---
 

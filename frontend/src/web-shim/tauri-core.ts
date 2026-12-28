@@ -9,12 +9,32 @@
 export async function invoke<T = unknown>(
     cmd: string,
     args?: Record<string, unknown>,
+    opts?: { signal?: AbortSignal; timeoutMs?: number },
 ): Promise<T> {
-    const res = await fetch(`/api/cmd/${cmd}`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(args ?? {}),
-    });
+    const controller = new AbortController();
+    // No limit unless the caller sets one: a command takes as long as the work
+    // behind it (a test run, a bundle build), as Tauri's invoke does.
+    const timeout =
+        opts?.timeoutMs === undefined
+            ? undefined
+            : setTimeout(
+                  () => controller.abort(new DOMException('Request timed out', 'TimeoutError')),
+                  opts.timeoutMs,
+              );
+    const onAbort = () => controller.abort(opts?.signal?.reason);
+    opts?.signal?.addEventListener('abort', onAbort, { once: true });
+    let res: Response;
+    try {
+        res = await fetch(`/api/cmd/${encodeURIComponent(cmd)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(args ?? {}),
+            signal: controller.signal,
+        });
+    } finally {
+        clearTimeout(timeout);
+        opts?.signal?.removeEventListener('abort', onAbort);
+    }
     if (!res.ok) {
         // Desktop-only commands are not implemented on the web backend, which
         // answers 404. The shared frontend invokes some of these unconditionally

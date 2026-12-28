@@ -121,10 +121,12 @@ pub(crate) fn preview_source_query(format: &str, props: &JsonValue, n: usize) ->
         .filter(|s| !s.is_empty());
     // Match each connector's own qualification (see the src.* arms in compile()).
     let qualified = match format {
-        "sqlserver" | "synapse" => format!("[{}].[{}]", schema.unwrap_or("dbo"), table),
+        "sqlserver" | "synapse" => {
+            format!("{}.{}", crate::ss_quote_ident(schema.unwrap_or("dbo")), crate::ss_quote_ident(table))
+        }
         "oracle" => match schema {
-            Some(s) => format!("\"{}\".\"{}\"", s, table),
-            None => format!("\"{}\"", table),
+            Some(s) => format!("{}.{}", quote_ident(s), quote_ident(table)),
+            None => quote_ident(table),
         },
         _ => match schema {
             Some(s) => format!("{}.{}", s, table),
@@ -251,9 +253,7 @@ pub(crate) fn build_view_sql(
             let scheme = if matches!(s, "minio" | "r2" | "b2") { "s3" } else { s };
             build_cloud_source(scheme, props, declared).map_err(|e| e.to_string())
         }
-        "src.postgres" | "src.cockroach" | "src.mysql" | "src.mariadb"
-        | "src.motherduck" | "src.ducklake" | "src.pgvector"
-        | "src.redshift" | "src.bigquery" | "src.quack" => build_relational_source(component_id, props),
+        c if is_relational_source(c) => build_relational_source(c, props),
         "src.athena" => build_athena_source(props),
         "src.avro" => Ok(build_avro_source(props)),
         "src.excel" => Ok(build_excel_source(props, declared)),
@@ -6188,6 +6188,12 @@ pub(crate) fn attach_prelude(component_id: &str, props: &JsonValue) -> String {
             let alias = if component_id == "src.iceberg" { "duckle_src" } else { "duckle_dst" };
             return iceberg_rest_attach(props, alias);
         }
+        // #432: a table with no version-hint.text is refused unless DuckDB may
+        // take the newest metadata file itself. It calls that unsafe, since a
+        // write still committing can leave that file, so only when asked.
+        "src.iceberg" if props.get("versionGuessing").and_then(JsonValue::as_bool).unwrap_or(false) => {
+            return "LOAD iceberg; SET unsafe_enable_version_guessing = true; ".into();
+        }
         "src.iceberg" | "snk.iceberg" => return "LOAD iceberg; ".into(),
         "src.delta" => return "LOAD delta; ".into(),
         // Vector Similarity Search uses the vss extension's array_*
@@ -6565,6 +6571,30 @@ fn pushdown_query_fn(component_id: &str) -> Option<&'static str> {
     }
 }
 
+/// The sources build_relational_source reads: a database DuckDB attaches, read
+/// by table or by a query. One list, so what reads a source's query and what
+/// is told how it is read cannot disagree.
+pub(crate) fn is_relational_source(component_id: &str) -> bool {
+    matches!(
+        component_id,
+        "src.postgres" | "src.cockroach" | "src.mysql" | "src.mariadb"
+            | "src.motherduck" | "src.ducklake" | "src.pgvector"
+            | "src.redshift" | "src.bigquery" | "src.quack"
+    )
+}
+
+/// The function that hands a relational source's query to its own server as
+/// written, when the step asks for that: pushdown on, for a family that has
+/// one. Otherwise DuckDB reads the query, as a subquery over the attached
+/// database.
+pub(crate) fn remote_query_fn(component_id: &str, props: &JsonValue) -> Option<&'static str> {
+    if relational_pushdown_on(props) {
+        pushdown_query_fn(component_id)
+    } else {
+        None
+    }
+}
+
 /// Whether the `pushdown` toggle is on (bool true or a truthy string).
 pub(crate) fn relational_pushdown_on(props: &JsonValue) -> bool {
     props.get("pushdown").and_then(JsonValue::as_bool).unwrap_or(false)
@@ -6604,15 +6634,13 @@ pub(crate) fn build_relational_source(component_id: &str, props: &JsonValue) -> 
         // execute in-database, only the result is returned), instead of the
         // (<sql>) subquery wrap that DuckDB's scanner re-parses and re-plans.
         // Families without a passthrough, or with pushdown off, keep the wrap.
-        if relational_pushdown_on(props) {
-            if let Some(func) = pushdown_query_fn(component_id) {
-                let inner = sql.trim().trim_end_matches(';').trim();
-                return Ok(format!(
-                    "SELECT * FROM {}('duckle_src', '{}')",
-                    func,
-                    sql_escape(inner)
-                ));
-            }
+        if let Some(func) = remote_query_fn(component_id, props) {
+            let inner = sql.trim().trim_end_matches(';').trim();
+            return Ok(format!(
+                "SELECT * FROM {}('duckle_src', '{}')",
+                func,
+                sql_escape(inner)
+            ));
         }
         return Ok(format!("({})", sql));
     }
@@ -7412,7 +7440,9 @@ pub(crate) fn build_db_sink(
     let keys = columns_list(props, "conflictColumns");
 
     // Upsert: set-based DELETE-by-key + re-INSERT (no PRIMARY KEY needed, and
-    // far faster than per-row writes). DuckDB runs the query, so `* EXCLUDE`
+    // far faster than per-row writes), by name as the other database sinks
+    // write, so the table can order its columns differently or hold one added
+    // by hand. DuckDB runs the query, so `* EXCLUDE`
     // and row-value IN work even when the target is an attached SQLite/DuckDB
     // file. An optional delete-flag column (deleteColumn = deleteValue) marks
     // rows to remove: their keys are deleted and they are not re-inserted -
@@ -7440,6 +7470,29 @@ pub(crate) fn build_db_sink(
             .map(|k| quote_ident(k))
             .collect::<Vec<_>>()
             .join(", ");
+        let soft = super::soft_delete_columns_from(props);
+        if let (Some(c), false) = (&del_col, soft.is_empty()) {
+            // A flagged row sets only the soft-delete columns of the row with
+            // its key. A live row is written by name: the table can hold its
+            // columns in another order, a column added after these last.
+            let (deletes, stays) = super::delete_flag_sql(&quote_ident(c), &del_val, sql_escape);
+            let set = soft
+                .iter()
+                .map(|s| format!("{q} = d.{q}", q = quote_ident(s)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let on = keys
+                .iter()
+                .map(|k| format!("tgt.{q} = d.{q}", q = quote_ident(k)))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            return Ok(format!(
+                "CREATE TABLE IF NOT EXISTS duckle_dst.{t} AS SELECT {sel} FROM {up} LIMIT 0; \
+                 DELETE FROM duckle_dst.{t} WHERE ({key_tuple}) IN (SELECT {key_tuple} FROM {up} WHERE {stays}); \
+                 INSERT INTO duckle_dst.{t} BY NAME SELECT {sel} FROM {up} WHERE {stays}; \
+                 UPDATE duckle_dst.{t} AS tgt SET {set} FROM (SELECT * FROM {up} WHERE {deletes}) AS d WHERE {on}"
+            ));
+        }
         let insert_filter = match &del_col {
             Some(c) => format!(
                 " WHERE {}",
@@ -7450,7 +7503,7 @@ pub(crate) fn build_db_sink(
         return Ok(format!(
             "CREATE TABLE IF NOT EXISTS duckle_dst.{t} AS SELECT {sel} FROM {up} LIMIT 0; \
              DELETE FROM duckle_dst.{t} WHERE ({keys}) IN (SELECT {keys} FROM {up}); \
-             INSERT INTO duckle_dst.{t} SELECT {sel} FROM {up}{insert_filter}",
+             INSERT INTO duckle_dst.{t} BY NAME SELECT {sel} FROM {up}{insert_filter}",
             t = t,
             sel = sel,
             up = up,

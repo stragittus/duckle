@@ -240,7 +240,7 @@ impl Console {
             accounts.push(e.clone());
         }
         let _ = unconfigured_before_token;
-        let loopback = is_loopback(host);
+        let loopback = crate::serve_http::is_loopback_host(host);
         let unconfigured = accounts.is_empty() && !has_machine_credential;
         let mode = match (unconfigured, loopback) {
             (false, _) => Mode::Claimed,
@@ -574,10 +574,6 @@ pub fn cookie_value(header: &str, name: &str) -> Option<String> {
         let (k, v) = pair.split_once('=')?;
         (k.trim() == name).then(|| v.trim().to_string())
     })
-}
-
-fn is_loopback(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
 }
 
 fn hash_token(token: &str) -> Result<String, String> {
@@ -1086,6 +1082,30 @@ mod tests {
             restarted.identify(None, Some(&cookie)).is_none(),
             "a signed-out session came back after a restart"
         );
+    }
+
+    /// GHSA-ph66-vv9f-874v: a session kept the role it was signed in with, whatever
+    /// became of the account. A person removed, or given a lower role, kept
+    /// the old one in their browser for the rest of the session, across
+    /// restarts.
+    #[test]
+    fn removing_or_demoting_an_account_ends_its_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let console = Console::configure(tmp.path(), "0.0.0.0", Some("s3cret-token")).expect("starts");
+        let signed_in = |token: &str| {
+            let (sid, _) = console.sign_in(token).unwrap().expect("signs in");
+            format!("{SESSION_COOKIE}={sid}")
+        };
+        let role = |cookie: &str| console.identify(None, Some(cookie)).map(|i| i.role);
+        let bob = signed_in(&console.create_account("bob", Role::Operator).unwrap());
+        let carol = signed_in(&console.create_account("carol", Role::Admin).unwrap());
+        assert_eq!((role(&bob), role(&carol)), (Some(Role::Operator), Some(Role::Admin)));
+
+        assert!(console.remove_account("bob").unwrap());
+        assert_eq!(role(&bob), None, "a removed account's session still works");
+
+        console.create_account("carol", Role::Viewer).unwrap();
+        assert_eq!(role(&carol), None, "a demoted account's session kept its old role");
     }
 
     /// An existing deployment has a console-users.json written by the previous version.

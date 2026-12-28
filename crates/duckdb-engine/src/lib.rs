@@ -177,6 +177,39 @@ pub enum EngineError {
     Other(String),
 }
 
+impl EngineError {
+    /// The same error with each secret value in its message shown as its
+    /// placeholder.
+    fn redacted(self, secrets: &[util::Secret]) -> Self {
+        let r = |m: String| redact_secret_values(&m, secrets);
+        match self {
+            EngineError::Config(m) => EngineError::Config(r(m)),
+            EngineError::Unsupported(m) => EngineError::Unsupported(r(m)),
+            EngineError::Query(m) => EngineError::Query(r(m)),
+            EngineError::Other(m) => EngineError::Other(r(m)),
+            EngineError::Cancelled => EngineError::Cancelled,
+        }
+    }
+}
+
+/// GHSA-fpvx-vmxc-wxxr: the secrets of one node's options, collected as a run of that
+/// node collects them.
+fn inspect_secrets(
+    format: &str,
+    options: &JsonValue,
+    resolved: std::collections::BTreeMap<String, String>,
+) -> Vec<util::Secret> {
+    let doc = serde_json::json!({ "nodes": [{ "id": "inspect", "position": { "x": 0, "y": 0 },
+        "data": { "label": "inspect", "componentId": format!("src.{format}"), "properties": options } }] });
+    let ws = std::env::var("DUCKLE_WORKSPACE").ok().filter(|w| !w.trim().is_empty());
+    serde_json::from_value::<PipelineDoc>(doc)
+        .map(|mut doc| {
+            doc.resolved_secrets = resolved;
+            collect_secrets(&doc, ws.as_deref().map(std::path::Path::new))
+        })
+        .unwrap_or_default()
+}
+
 impl From<EngineError> for InspectError {
     fn from(err: EngineError) -> Self {
         match err {
@@ -1043,6 +1076,48 @@ impl DuckdbEngine {
         }
     }
 
+    /// Stream rows from `view` in bounded `batch_size` pages so warehouse sinks
+    /// (Snowflake, SQL Server, Databricks) can avoid materializing entire large
+    /// tables into `Vec<JsonValue>` at once.
+    #[allow(dead_code)]
+    fn run_view_batches<F>(
+        &self,
+        db: Option<&Path>,
+        secret_prefix: &str,
+        view: &str,
+        batch_size: usize,
+        mut on_batch: F,
+    ) -> Result<usize, EngineError>
+    where
+        F: FnMut(Vec<JsonValue>) -> Result<(), EngineError>,
+    {
+        let page = batch_size.max(1);
+        let mut offset = 0usize;
+        let mut total = 0usize;
+        loop {
+            self.check_cancelled()?;
+            let sql = format!(
+                "{}SELECT * FROM {} LIMIT {} OFFSET {}",
+                secret_prefix,
+                plan::quote_ident(view),
+                page,
+                offset
+            );
+            let rows = self.run_rows(db, &sql)?;
+            if rows.is_empty() {
+                break;
+            }
+            let n = rows.len();
+            on_batch(rows)?;
+            total += n;
+            offset += n;
+            if n < page {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
     /// The run variables set so far, as text, for passing into a child job.
     ///
     /// A child runs in its own database, so a value the parent worked out cannot be
@@ -1156,7 +1231,16 @@ impl DuckdbEngine {
         // as ${ENV:...} reaches the ATTACH verbatim, the connection fails, and
         // autodetect falls back to a fake schema (issue #148).
         let mut options = options;
-        crate::context::apply_env_to_value(&mut options);
+        let resolved = crate::context::apply_env_to_value(&mut options);
+        // GHSA-fpvx-vmxc-wxxr: a driver's error can quote what it was given, a connection
+        // string with its password say, so an inspect's error is redacted as a
+        // run's is, whichever surface asked: the web editor, the desktop's
+        // autodetect, the catalog.
+        let secrets = inspect_secrets(format, &options, resolved);
+        self.inspect_resolved(format, &options).map_err(|e| e.redacted(&secrets))
+    }
+
+    fn inspect_resolved(&self, format: &str, options: &JsonValue) -> Result<Inspection, EngineError> {
         // SQL Server / Synapse: introspect through the catalog, never a SELECT *
         // probe. The tiberius driver panics (todo!) while parsing the result
         // COLMETADATA for a sql_variant column or a CLR UDT (geometry /
@@ -1168,11 +1252,11 @@ impl DuckdbEngine {
         // and every column type resolves. Returns None only when there is no
         // table / query to introspect, in which case we fall through.
         if matches!(format, "sqlserver" | "synapse") {
-            if let Some(insp) = self.inspect_sqlserver_catalog(format, &options)? {
+            if let Some(insp) = self.inspect_sqlserver_catalog(format, options)? {
                 return Ok(insp);
             }
         }
-        let select = match plan::source_select_for_format(format, &options) {
+        let select = match plan::source_select_for_format(format, options) {
             Some(select) => select,
             // An ATTACH-relational source (postgres/mysql/...) has a SELECT
             // builder; None here means its connection props are incomplete, not
@@ -1189,9 +1273,9 @@ impl DuckdbEngine {
             // clickhouse, ...) that only produces rows at run time. Inspect it by
             // running the same driver with a capped query into a throwaway DB
             // (issue #148).
-            None => return self.inspect_driver_source(format, &options),
+            None => return self.inspect_driver_source(format, options),
         };
-        let prelude = self.source_prelude(format, &options);
+        let prelude = self.source_prelude(format, options);
 
         // The prelude can open with a CREATE SECRET, whose own answer comes first.
         let describe_sql = format!("{}DESCRIBE {};", prelude, select);
@@ -6843,6 +6927,14 @@ fn ss_quote_ident(s: &str) -> String {
     format!("[{}]", s.replace(']', "]]"))
 }
 
+/// ClickHouse identifier quoting: backticks, with a backslash or a backtick
+/// inside escaped by a backslash. ClickHouse reads backslash escapes in a
+/// quoted name, so doubling the backtick alone leaves a name that ends in a
+/// backslash free to swallow the closing one.
+fn ch_quote_ident(s: &str) -> String {
+    format!("`{}`", s.replace('\\', "\\\\").replace('`', "\\`"))
+}
+
 /// Convert a two's-complement big-endian byte string (CQL varint encoding)
 /// to an exact base-10 string. Arbitrary precision - varints and the
 /// unscaled part of decimals can exceed i64/i128, so we do the base-256
@@ -7514,6 +7606,18 @@ fn sql_literal(v: &JsonValue, target_type: Option<&str>, dialect: Dialect) -> St
                     }
                 }
             }
+            // SQL Server's DATETIMEOFFSET takes an offset as +HH:MM only, and
+            // DuckDB prints a whole-hour one as +HH (every host in UTC): the
+            // minutes are added. Keyed off the column type, as above.
+            if dialect == Dialect::SqlServer {
+                if let Some(t) = target_type {
+                    let norm = t.trim().to_ascii_uppercase();
+                    let whole_hour = s.len() > 3 && matches!(s.as_bytes()[s.len() - 3], b'+' | b'-');
+                    if (norm.contains("TIME ZONE") || norm.contains("TIMESTAMPTZ")) && whole_hour {
+                        return quote(&format!("{s}:00"));
+                    }
+                }
+            }
             quote(s)
         }
         JsonValue::Array(_) | JsonValue::Object(_) => {
@@ -8142,14 +8246,30 @@ fn build_native_upsert_sql(
                         .map(|c| format!("\"{}\"", c.replace('"', "\"\"")))
                         .collect::<Vec<_>>()
                         .join(", ");
-                    vec![
+                    let removes = if spec.soft_delete_columns.is_empty() {
                         format!(
                             "DELETE FROM {target} WHERE ({keys}) IN (SELECT {keys} FROM {staging} WHERE {deletes})",
                             target = target_native,
                             staging = staging_native,
                             keys = key_list,
                             deletes = deletes,
-                        ),
+                        )
+                    } else {
+                        // Keeping deleted rows: a flagged row sets only the
+                        // soft-delete columns of the row with its key.
+                        let q = |c: &str| format!("\"{}\"", c.replace('"', "\"\""));
+                        let (flagged, _) =
+                            plan::delete_flag_sql(&format!("s.{flag}"), &spec.delete_value, |v| v.replace('\'', "''"));
+                        let set = spec.soft_delete_columns.iter().map(|c| format!("{c} = s.{c}", c = q(c))).collect::<Vec<_>>();
+                        let on = spec.conflict_cols.iter().map(|c| format!("t.{c} = s.{c}", c = q(c))).collect::<Vec<_>>();
+                        format!(
+                            "UPDATE {target_native} AS t SET {} FROM {staging_native} AS s WHERE {} AND {flagged}",
+                            set.join(", "),
+                            on.join(" AND ")
+                        )
+                    };
+                    vec![
+                        removes,
                         format!(
                             "INSERT INTO {target} ({cols}) SELECT {cols} FROM {staging} WHERE {stays} {conflict}",
                             target = target_native,
@@ -8180,7 +8300,10 @@ fn build_native_upsert_sql(
                 Some(
                     set_cols
                         .iter()
-                        .map(|c| format!("`{c}` = VALUES(`{c}`)"))
+                        .map(|c| {
+                            let q = format!("`{}`", c.replace('`', "``"));
+                            format!("{q} = VALUES({q})")
+                        })
                         .collect::<Vec<_>>()
                         .join(", "),
                 )
@@ -8237,14 +8360,28 @@ fn build_native_upsert_sql(
                         Some(set_clause) => format!(" ON DUPLICATE KEY UPDATE {}", set_clause),
                         None => String::new(),
                     };
-                    vec![
+                    let removes = if spec.soft_delete_columns.is_empty() {
                         format!(
                             "DELETE FROM {target} WHERE ({keys}) IN (SELECT {keys} FROM {staging} WHERE {deletes})",
                             target = target_native,
                             staging = staging_native,
                             keys = key_list,
                             deletes = deletes
-                        ),
+                        )
+                    } else {
+                        let q = |c: &str| format!("`{}`", c.replace('`', "``"));
+                        let (flagged, _) =
+                            plan::delete_flag_sql(&format!("s.{flag}"), &spec.delete_value, |v| v.replace('\'', "''"));
+                        let set = spec.soft_delete_columns.iter().map(|c| format!("t.{c} = s.{c}", c = q(c))).collect::<Vec<_>>();
+                        let on = spec.conflict_cols.iter().map(|c| format!("t.{c} = s.{c}", c = q(c))).collect::<Vec<_>>();
+                        format!(
+                            "UPDATE {target_native} AS t JOIN {staging_native} AS s ON {} SET {} WHERE {flagged}",
+                            on.join(" AND "),
+                            set.join(", ")
+                        )
+                    };
+                    vec![
+                        removes,
                         format!(
                             "{head} ({cols}) SELECT {cols} FROM {staging} WHERE {stays}{tail}",
                             staging = staging_native,
@@ -8258,6 +8395,74 @@ fn build_native_upsert_sql(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod native_upsert_tests {
+    use super::*;
+
+    fn spec(family: plan::UpsertFamily, soft: &[&str]) -> plan::UpsertSpec {
+        plan::UpsertSpec {
+            family,
+            attach: String::new(),
+            target: "duckle_dst.\"app\".\"people\"".into(),
+            from_view: "up".into(),
+            raw_schema: Some("app".into()),
+            raw_table: "people".into(),
+            conflict_cols: vec!["id".into()],
+            delete_column: Some("op".into()),
+            delete_value: "delete".into(),
+            soft_delete_columns: soft.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    /// Keeping deleted rows: a flagged row updates only the soft-delete
+    /// columns of the row with its key, and no statement deletes anything.
+    #[test]
+    fn a_soft_delete_updates_the_flag_columns_instead_of_deleting() {
+        let cols: Vec<String> = ["id", "name", "deleted", "deleted_at"].iter().map(|s| s.to_string()).collect();
+        let data: Vec<&String> = cols.iter().collect();
+        let set: Vec<&String> = cols[1..].iter().collect();
+        let soft = ["deleted", "deleted_at"];
+
+        let pg = build_native_upsert_sql(&spec(plan::UpsertFamily::Postgres, &soft), &set, &data, "\"app\".\"people\"", "public.stage");
+        assert_eq!(
+            pg[0],
+            "UPDATE \"app\".\"people\" AS t SET \"deleted\" = s.\"deleted\", \"deleted_at\" = s.\"deleted_at\" \
+             FROM public.stage AS s WHERE t.\"id\" = s.\"id\" AND s.\"op\" IN ('delete', 'deleted')"
+        );
+        assert!(pg[1].starts_with("INSERT INTO \"app\".\"people\" (\"id\", \"name\", \"deleted\", \"deleted_at\") SELECT"), "{}", pg[1]);
+        assert!(pg.iter().all(|s| !s.starts_with("DELETE")), "{pg:?}");
+
+        let my = build_native_upsert_sql(&spec(plan::UpsertFamily::MySql, &soft), &set, &data, "", "stage");
+        assert_eq!(
+            my[0],
+            "UPDATE `app`.`people` AS t JOIN stage AS s ON t.`id` = s.`id` \
+             SET t.`deleted` = s.`deleted`, t.`deleted_at` = s.`deleted_at` WHERE s.`op` IN ('delete', 'deleted')"
+        );
+        assert!(my.iter().all(|s| !s.starts_with("DELETE")), "{my:?}");
+
+        // Without soft-delete columns a flagged row is still deleted.
+        let hard = build_native_upsert_sql(&spec(plan::UpsertFamily::Postgres, &[]), &set, &data, "\"app\".\"people\"", "public.stage");
+        assert!(hard[0].starts_with("DELETE FROM \"app\".\"people\""), "{}", hard[0]);
+    }
+
+    /// GHSA-4v3p-f96j-26qp: a column's name comes from the data upstream (a
+    /// CSV header, say), so a backtick in it is doubled in the update list too.
+    #[test]
+    fn a_backtick_in_a_column_name_is_doubled_in_the_update_list() {
+        let cols: Vec<String> = ["id", "na`me"].iter().map(|s| s.to_string()).collect();
+        let data: Vec<&String> = cols.iter().collect();
+        let set: Vec<&String> = cols[1..].iter().collect();
+        let mut plain = spec(plan::UpsertFamily::MySql, &[]);
+        plain.delete_column = None;
+        let my = build_native_upsert_sql(&plain, &set, &data, "", "stage");
+        assert_eq!(
+            my[0],
+            "INSERT INTO `app`.`people` (`id`, `na``me`) SELECT `id`, `na``me` FROM stage \
+             ON DUPLICATE KEY UPDATE `na``me` = VALUES(`na``me`)"
+        );
     }
 }
 
@@ -10108,6 +10313,22 @@ mod sql_literal_tests {
             sql_literal(&json!("2024-12-31 09:00:00+00"), Some("TIMESTAMP WITH TIME ZONE"), d),
             "TO_TIMESTAMP_TZ('2024-12-31 09:00:00+00', 'YYYY-MM-DD HH24:MI:SS.FF6 TZR')"
         );
+    }
+
+    /// SQL Server's DATETIMEOFFSET takes an offset as +HH:MM only, and
+    /// DuckDB prints a whole-hour one as +HH, as on every host in UTC: the
+    /// minutes are added. The column type decides, never the value's shape.
+    #[test]
+    fn sqlserver_time_zone_offsets_carry_minutes() {
+        let d = Dialect::SqlServer;
+        let tz = Some("TIMESTAMP WITH TIME ZONE");
+        assert_eq!(sql_literal(&json!("2026-12-15 09:04:12.123456+00"), tz, d), "'2026-12-15 09:04:12.123456+00:00'");
+        assert_eq!(sql_literal(&json!("2026-12-15 04:04:12-05"), Some("TIMESTAMPTZ"), d), "'2026-12-15 04:04:12-05:00'");
+        assert_eq!(sql_literal(&json!("2026-12-15 14:34:12.5+05:30"), tz, d), "'2026-12-15 14:34:12.5+05:30'");
+        assert_eq!(sql_literal(&json!("infinity"), tz, d), "'infinity'");
+        assert_eq!(sql_literal(&json!(""), tz, d), "''");
+        assert_eq!(sql_literal(&json!("2026-12-15 09:04:12+00"), Some("VARCHAR"), d), "'2026-12-15 09:04:12+00'");
+        assert_eq!(sql_literal(&json!("2026-12-15 09:04:12+00"), None, d), "'2026-12-15 09:04:12+00'");
     }
 
     #[test]

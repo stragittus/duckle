@@ -178,6 +178,11 @@ pub struct SnowflakeSinkSpec {
     /// leaves the target alone rather than emptying it on the strength of an
     /// upstream that may simply have failed to produce.
     pub truncate_first: bool,
+    /// Empty the table even for a run with no rows, where the mode empties it
+    /// (`truncate_first`): no table is made from no rows, so one not there
+    /// stays so. Set by Duckle Replication, for which no rows means an empty
+    /// table rather than an upstream that failed to produce.
+    pub truncate_when_empty: bool,
 }
 
 /// src.snowflake: SQL API read. Sends a SELECT (either user-provided
@@ -221,6 +226,9 @@ pub struct OracleSinkSpec {
     /// Upsert delete propagation (see SnowflakeSinkSpec). None disables it.
     pub delete_column: Option<String>,
     pub delete_value: String,
+    /// Empty the table even for a run with no rows, in "truncate" mode. Set by
+    /// Duckle Replication; see SnowflakeSinkSpec.truncate_when_empty.
+    pub truncate_when_empty: bool,
 }
 
 /// src.oracle: Oracle SELECT via the oracle crate. Same feature gate.
@@ -2417,6 +2425,12 @@ pub struct SqlServerSinkSpec {
     /// Upsert delete propagation (see SnowflakeSinkSpec). None disables it.
     pub delete_column: Option<String>,
     pub delete_value: String,
+    /// With `delete_column`: a flagged row sets these columns on the row with
+    /// its key instead of deleting it (`softDeleteColumns`).
+    pub soft_delete_columns: Vec<String>,
+    /// Empty the table even for a run with no rows, in "truncate" mode. Set by
+    /// Duckle Replication; see SnowflakeSinkSpec.truncate_when_empty.
+    pub truncate_when_empty: bool,
 }
 
 /// src.sqlserver / src.synapse: TDS SELECT via tiberius.
@@ -2434,6 +2448,10 @@ pub struct SqlServerSourceSpec {
     /// for legacy servers (e.g. SQL Server 2014 and older) that cannot
     /// negotiate the TLS 1.2+ that rustls requires. Defaults to true.
     pub encrypt: bool,
+    /// Type each column as SQL Server declares it, not from its values: how
+    /// a replication copy reads a table, the way its captured changes are
+    /// read. Not a form field.
+    pub declared_types: bool,
 }
 
 /// snk.clickhouse: HTTP INSERT to a ClickHouse table.
@@ -2940,6 +2958,13 @@ pub struct DatabricksSinkSpec {
     /// Upsert delete propagation (see SnowflakeSinkSpec). None disables it.
     pub delete_column: Option<String>,
     pub delete_value: String,
+    /// "truncate" write mode: empty the table, then insert, so it holds this
+    /// run's rows and nothing older. Only when there are rows to write, as
+    /// SnowflakeSinkSpec.truncate_first explains.
+    pub truncate_first: bool,
+    /// Empty the table even for a run with no rows, where `truncate_first`.
+    /// Set by Duckle Replication; see SnowflakeSinkSpec.truncate_when_empty.
+    pub truncate_when_empty: bool,
 }
 
 /// snk.webhook / snk.rest / vendor HTTP sinks: one HTTP POST/PUT
@@ -3263,6 +3288,9 @@ pub struct UpsertSpec {
     /// the INSERT. None keeps the plain ON CONFLICT / ON DUPLICATE KEY path.
     pub delete_column: Option<String>,
     pub delete_value: String,
+    /// With `delete_column`: a flagged row sets these columns on the row with
+    /// its key instead of deleting it (`softDeleteColumns`).
+    pub soft_delete_columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]

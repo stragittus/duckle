@@ -69,6 +69,12 @@ pub struct TargetStatus {
     pub error: Option<String>,
     pub failures: u32,
     pub tables: Vec<TableStatus>,
+    /// The site it is applied at, when that is not where the source is read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    /// It keeps a row the source deletes, marked deleted.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub soft_delete: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,8 +117,11 @@ pub fn status(workspace: &Path, name: &str) -> Result<TaskStatus, String> {
     };
     let max_lag = task.as_ref().map(|t| t.options.max_lag_mb).unwrap_or(u64::MAX);
     let mut targets = Vec::new();
+    // At another site, the targets applied there; where the source is read,
+    // every one, those elsewhere as they last said they stood.
+    let here = state::read_site(workspace, name).and_then(|s| s.site);
     if let Some(t) = &task {
-        for target in &t.targets {
+        for target in t.targets.iter().filter(|t| here.is_none() || t.site == here) {
             let st = state::read_target(workspace, name, &target.name);
             let backlog = captured_seq.saturating_sub(st.applied_seq);
             let latency_seconds = if backlog > 0 {
@@ -164,6 +173,8 @@ pub fn status(workspace: &Path, name: &str) -> Result<TaskStatus, String> {
                 error: st.error.clone(),
                 failures: st.failures,
                 tables,
+                site: target.site.clone(),
+                soft_delete: target.soft_delete,
             });
         }
     }
@@ -184,7 +195,8 @@ pub fn status(workspace: &Path, name: &str) -> Result<TaskStatus, String> {
         error: beat.as_ref().and_then(|b| b.error.clone()),
         started_at: if running { beat.as_ref().map(|b| b.started_at.clone()) } else { None },
         beat_at: beat.as_ref().map(|b| b.beat_at.clone()),
-        slot: task.as_ref().map(|t| t.slot()).unwrap_or_default(),
+        // A MySQL source is read from its binary log: there is no slot.
+        slot: task.as_ref().filter(|t| t.postgres_source()).map(|t| t.slot()).unwrap_or_default(),
         captured_seq,
         captured_lsn: cap.end_lsn.clone(),
         last_commit_ts: cap.last_commit_ts.clone(),

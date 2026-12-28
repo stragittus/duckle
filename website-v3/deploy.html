@@ -128,7 +128,7 @@
 <header class="nav" id="nav">
   <div class="nav-inner">
     <a class="brand" href="index.html" aria-label="Duckle home"><img src="assets/img/duckle-mark.v4.svg" alt="" width="46" height="46" /><span>Duckle</span></a>
-    <a class="tab js-cloud" href="index.html#cloud" aria-label="Try Duckle Cloud free for 90 days"><span>Try</span><span>Cloud</span><span>Free</span></a>
+    <a class="tab" href="https://github.com/slothflowlabs/duckle/releases/latest" target="_blank" rel="noopener" aria-label="Download Duckle"><span>Download</span><span>Duckle</span></a>
     <button class="burger" id="menuBtn" type="button" aria-label="Open the menu" aria-controls="menu" aria-expanded="false"><i></i><i></i><i></i></button>
   </div>
 </header>
@@ -146,7 +146,7 @@
 <div class="fly" id="fly" aria-hidden="true" hidden>
   <div class="fly-in">
     <button class="fly-x" type="button" tabindex="-1" title="Stop the banner">&times;</button>
-    <a class="fly-go js-cloud" href="index.html#cloud" tabindex="-1"><span class="fly-banner">Duckle Cloud is coming <i>&#10033;</i> Sign up for a free 90-day trial <b>&rarr;</b></span><span class="fly-rope"></span><img class="fly-cloud" src="assets/img/cloud.svg" alt="" width="124" height="80" /></a>
+    <a class="fly-go" href="https://github.com/slothflowlabs/duckle/releases/latest" target="_blank" rel="noopener" tabindex="-1"><span class="fly-banner">Download Duckle <i>&#10033;</i> Open source pipelines for every machine <b>&rarr;</b></span><span class="fly-rope"></span><img class="fly-cloud" src="assets/img/cloud.svg" alt="" width="124" height="80" /></a>
   </div>
 </div>
 <!-- /v3:header -->
@@ -393,7 +393,7 @@
 
     <div class="warn">
       <b>The published image defaults to <code>web</code>, not <code>serve</code>.</b>
-      <p><code>ghcr.io/slothflowlabs/duckle-web</code> has an entrypoint of <code>duckle-runner web</code>. Run it unchanged and you get the editor with no scheduler, and every cron you configure will sit there and never fire. If you want scheduled pipelines, override the command to <code>serve</code>. Every example on this page does.</p>
+      <p><code>ghcr.io/slothflowlabs/duckle-web</code> has an entrypoint of <code>duckle-entrypoint duckle-runner web</code>. Run it unchanged and you get the editor with no scheduler, and every cron you configure will sit there and never fire. If you want scheduled pipelines, run <code>duckle-runner serve</code> instead, keeping <code>duckle-entrypoint</code> in front so the server runs as the owner of <code>/workspace</code> rather than as root. Every example on this page does.</p>
     </div>
   </div>
 </section>
@@ -405,7 +405,7 @@
     <div class="dep-grid">
       <div class="dep-card">
         <h4>1. Without a credential it starts claimable</h4>
-        <p>On <code>127.0.0.1</code> the console is open, because reaching it means already being on the machine. Bind to any other address with no credential and it starts <b>unclaimed</b>: for fifteen minutes anyone who reaches it can claim administrator. Pass <code>--token</code>, set <code>DUCKLE_CONSOLE_TOKEN</code>, or create accounts first. An empty value is refused rather than treated as absent, so an unresolved secret fails loudly instead of opening that window<code>DUCKLE_CONSOLE_TOKEN</code>, or create accounts. That is deliberate: a bind that cannot be authenticated should fail rather than serve and warn.</p>
+        <p>On <code>127.0.0.1</code> the console is open, because reaching it means already being on the machine. Bind to any other address with no credential and it starts <b>unclaimed</b>: for fifteen minutes it can be claimed by whoever holds the setup code it prints to its own output, which is what proves they run it rather than merely reach it. Pass <code>--token</code>, set <code>DUCKLE_CONSOLE_TOKEN</code>, or create accounts first to skip that window. An empty value is refused rather than treated as absent, so an unresolved secret fails loudly instead of opening it.</p>
       </div>
       <div class="dep-card">
         <h4>2. Your proxy terminates TLS</h4>
@@ -439,8 +439,8 @@
     <h3 class="dep-h3">Part 2: connect the studio to it</h3>
     <div class="ladder">
       <div class="rung"><b>Step 4</b><span><em>Finish the wizard.</em> In the studio, choose where the server runs and give it the address, <code>http://&lt;host&gt;:8095</code>. The studio checks it answers before it offers to claim it.</span></div>
-      <div class="rung"><b>Step 5</b><span><em>Claim it, within 15 minutes.</em> The server hands back a token exactly once and stores only a hash. The studio keeps it encrypted, so you never paste it again. Miss the window and you restart the server to reopen it.</span></div>
-      <div class="rung"><b>Step 6</b><span><em>Check it locked itself down.</em> Reload <code>/setup</code> in a browser. It must answer <code>410 Gone</code>. If it still shows the claim page, it is still claimable by anyone who can reach the port.</span></div>
+      <div class="rung"><b>Step 5</b><span><em>Claim it, within 15 minutes.</em> Give the setup code from the server's output. The server hands back a token exactly once and stores only a hash. The studio keeps it encrypted, so you never paste it again. Miss the window and you restart the server to reopen it.</span></div>
+      <div class="rung"><b>Step 6</b><span><em>Check it locked itself down.</em> Reload <code>/setup</code> in a browser. It must answer <code>410 Gone</code>. If it still shows the claim page, it is not set up, and whoever reads its setup code can still claim it.</span></div>
     </div>
 
     <h3 class="dep-h3">Part 3: publish a pipeline</h3>
@@ -689,9 +689,9 @@ ExecStart=/usr/bin/docker run --rm --name duckle \\
   -v /srv/duckle:/workspace \\
   -e DUCKLE_CONSOLE_TOKEN \\
   -e DUCKLE_MAX_CONCURRENT_RUNS \\
-  --entrypoint duckle-runner \\
+  --entrypoint duckle-entrypoint \\
   ghcr.io/slothflowlabs/duckle-web:latest \\
-  serve --host 0.0.0.0 --port 8080 --workspace /workspace
+  duckle-runner serve --host 0.0.0.0 --port 8080 --workspace /workspace
 
 [Install]
 WantedBy=multi-user.target
@@ -720,8 +720,8 @@ systemctl daemon-reload &amp;&amp; systemctl enable --now duckle</code></pre>
   "containerDefinitions": [{
     "name": "duckle",
     "image": "ghcr.io/slothflowlabs/duckle-web:latest",
-    "entryPoint": ["duckle-runner"],
-    "command": ["serve", "--host", "0.0.0.0", "--port", "8080", "--workspace", "/workspace"],
+    "entryPoint": ["duckle-entrypoint"],
+    "command": ["duckle-runner", "serve", "--host", "0.0.0.0", "--port", "8080", "--workspace", "/workspace"],
     "portMappings": [{ "containerPort": 8080 }],
     "mountPoints": [{ "sourceVolume": "workspace", "containerPath": "/workspace" }],
     "secrets": [{
@@ -753,8 +753,8 @@ spec:
       containers:
         - name: duckle
           image: ghcr.io/slothflowlabs/duckle-web:latest
-          command: ["duckle-runner"]
-          args: ["serve", "--host", "0.0.0.0", "--port", "8080", "--workspace", "/workspace"]
+          command: ["duckle-entrypoint"]
+          args: ["duckle-runner", "serve", "--host", "0.0.0.0", "--port", "8080", "--workspace", "/workspace"]
           ports: [{ containerPort: 8080 }]
           env:
             - name: DUCKLE_CONSOLE_TOKEN
@@ -811,9 +811,9 @@ docker run -d --restart=always --name duckle \
   -v /mnt/spill:/spill \
   -e DUCKLE_CONSOLE_TOKEN="$TOKEN" \
   -e DUCKLE_TEMP_DIR=/spill \
-  --entrypoint duckle-runner \
+  --entrypoint duckle-entrypoint \
   ghcr.io/slothflowlabs/duckle-web:latest \
-  serve --host 0.0.0.0 --port 8080 --workspace /workspace</code></pre>
+  duckle-runner serve --host 0.0.0.0 --port 8080 --workspace /workspace</code></pre>
     <p class="muted">Publish it through Application Gateway or an Azure Front Door origin for TLS.</p>
 
     <h3 class="dep-h3">Container Apps</h3>
@@ -829,8 +829,8 @@ docker run -d --restart=always --name duckle \
   --target-port 8080 --ingress external \
   --secrets console-token=keyvaultref:https://my-vault.vault.azure.net/secrets/duckle-console-token,identityref:system \
   --env-vars DUCKLE_CONSOLE_TOKEN=secretref:console-token DUCKLE_MAX_CONCURRENT_RUNS=4 \
-  --command duckle-runner \
-  --args serve --host 0.0.0.0 --port 8080 --workspace /workspace
+  --command duckle-entrypoint \
+  --args duckle-runner serve --host 0.0.0.0 --port 8080 --workspace /workspace
 
 # Mount an Azure Files share at /workspace so state survives a revision.
 az containerapp update --name duckle --resource-group data \
@@ -852,8 +852,8 @@ az containerapp update --name duckle --resource-group data \
     <pre><code>gcloud compute instances create-with-container duckle \
   --machine-type=c3-standard-8 \
   --container-image=ghcr.io/slothflowlabs/duckle-web:latest \
-  --container-command=duckle-runner \
-  --container-arg=serve --container-arg=--host --container-arg=0.0.0.0 \
+  --container-command=duckle-entrypoint \
+  --container-arg=duckle-runner --container-arg=serve --container-arg=--host --container-arg=0.0.0.0 \
   --container-arg=--port --container-arg=8080 \
   --container-arg=--workspace --container-arg=/workspace \
   --container-mount-disk=mount-path=/workspace,name=duckle-ws \
@@ -908,8 +908,8 @@ spec:
       containers:
         - name: worker
           image: ghcr.io/slothflowlabs/duckle-web:latest
-          command: ["duckle-runner"]
-          args: ["work", "--workspace", "/workspace"]
+          command: ["duckle-entrypoint"]
+          args: ["duckle-runner", "work", "--workspace", "/workspace"]
           volumeMounts: [{ name: workspace, mountPath: /workspace }]
       volumes:
         - name: workspace
@@ -980,10 +980,10 @@ spec:
 <section class="sec cta-sec" aria-labelledby="closingLine">
   <div class="wrap">
     <div class="cta-box" data-rv>
-      <p class="cta-h" id="closingLine"><span>Duckle Cloud</span> <span>is coming.</span> <span class="k">Get ready.</span></p>
+      <p class="cta-h" id="closingLine"><span>Download</span> <span>Duckle.</span> <span class="k">Open source.</span></p>
       <div class="cta-r">
-        <p>Get ready for a free 90-day trial. Join the early-access list and we will tell you when it opens.</p>
-        <a class="pill-btn pill-sm js-cloud" href="index.html#cloud">Get early access <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
+        <p>Pipelines for every machine: one file for Windows, macOS or Linux, x64 or arm64, with no account and no sign-up.</p>
+        <a class="pill-btn pill-sm" href="https://github.com/slothflowlabs/duckle/releases/latest" target="_blank" rel="noopener">Download <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" class="i"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg></a>
       </div>
       <img class="cta-obj" src="assets/img/duckle-mark.v4.svg" alt="" width="190" height="190" />
     </div>
@@ -1004,12 +1004,12 @@ spec:
     </div>
     <div class="ft-cards">
       <div class="fc fc-dark" data-rv>
-        <p class="fc-n">236<i class="pl"><span class="sr-only">+</span></i></p>
+        <p class="fc-n">239<i class="pl"><span class="sr-only">+</span></i></p>
         <p>Connectors, from databases to SaaS APIs.</p>
         <div class="fc-logos"><span><img src="assets/img/logos/postgresql.svg" alt="" width="20" height="20" /></span><span><img src="assets/img/logos/snowflake.svg" alt="" width="20" height="20" /></span><span><img src="assets/img/logos/kafka.svg" alt="" width="20" height="20" /></span><span><img src="assets/img/logos/amazon-s3.svg" alt="" width="20" height="20" /></span><span><img src="assets/img/logos/bigquery.svg" alt="" width="20" height="20" /></span><span><img src="assets/img/logos/salesforce.svg" alt="" width="20" height="20" /></span></div>
       </div>
       <div class="fc fc-light" data-rv style="--i:1">
-        <p class="fc-n">446</p>
+        <p class="fc-n">449</p>
         <p>Components, every one on the same canvas.</p>
         <div class="fc-tags"><span>Sources</span><span>Transforms</span><span>Sinks</span><span>Quality checks</span></div>
       </div>

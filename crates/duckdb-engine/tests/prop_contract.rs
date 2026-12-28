@@ -404,6 +404,20 @@ mod plan_arms {
                  description",
             ),
 
+            // Set by Duckle itself, never by a person.
+            ("src.sqlserver", "declaredTypes") => Some(
+                "set only by a replication task's first copy, so a copied row is typed as its \
+                 captured changes are (replication/apply.rs:73, mod.rs:6988)",
+            ),
+            (_, "softDeleteColumns") => Some(
+                "set only by a replication target that keeps deleted rows (replication/apply.rs:35), \
+                 read through soft_delete_columns_from (mod.rs:2297)",
+            ),
+            (_, "truncateWhenEmpty") => Some(
+                "set only by a replication copy or truncate, for which no rows means an empty \
+                 table; a pipeline keeps its table when nothing arrives, which a form must not undo",
+            ),
+
             // Rendered by PropertiesPanel itself rather than by a manifest
             // section, so it is reachable in the editor and invisible to a
             // check that reads manifests.

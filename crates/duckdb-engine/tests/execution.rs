@@ -4633,6 +4633,117 @@ fn duckdb_upsert_with_delete_propagation() {
     assert_delete_propagation_result(&out);
 }
 
+/// With softDeleteColumns, a row flagged for delete sets only those columns on
+/// the row with its key, which keeps every other value; a live row writes them
+/// too, so a key written again comes back; a flagged key the table does not
+/// have is not written at all. The changes name their columns in another
+/// order than the table, so they must be written by name.
+#[test]
+fn a_soft_delete_marks_the_row_and_keeps_its_values() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = write_file(
+        tmp.path(),
+        "seed.csv",
+        "id,name,deleted,deleted_at\n1,alice,false,\n2,bob,false,\n3,carol,false,\n5,erin,true,2026-12-01 09:00:00\n",
+    );
+    let changes = write_file(
+        tmp.path(),
+        "changes.csv",
+        "id,deleted_at,name,op,deleted\n2,,BOB,upsert,false\n3,2026-12-15 10:00:00,,delete,true\n\
+         4,,dave,upsert,false\n9,2026-12-15 10:00:00,,delete,true\n5,,erin,upsert,false\n",
+    );
+    for (sink, reader) in [("snk.duckdb", "src.duckdb"), ("snk.sqlite", "src.sqlite")] {
+        let db = out_path(tmp.path(), &format!("{}.db", sink.replace('.', "_")));
+        let out = out_path(tmp.path(), &format!("{}.csv", sink.replace('.', "_")));
+        let seeded = engine.execute_pipeline(&doc(
+            json!([
+                node("s", "src.csv", json!({ "path": seed, "hasHeader": true })),
+                node("w", sink, json!({ "database": db, "tableName": "people", "mode": "overwrite" })),
+            ]),
+            json!([main_edge("e", "s", "w")]),
+        ));
+        assert_eq!(seeded.status, "ok", "{sink} seed: {:?}", seeded.error);
+        let applied = engine.execute_pipeline(&doc(
+            json!([
+                node("s", "src.csv", json!({ "path": changes, "hasHeader": true })),
+                node("w", sink, json!({
+                    "database": db, "tableName": "people", "mode": "upsert",
+                    "conflictColumns": ["id"], "deleteColumn": "op", "deleteValue": "delete",
+                    "softDeleteColumns": ["deleted", "deleted_at"]
+                })),
+            ]),
+            json!([main_edge("e", "s", "w")]),
+        ));
+        assert_eq!(applied.status, "ok", "{sink} apply: {:?}", applied.error);
+        let read = engine.execute_pipeline(&doc(
+            json!([
+                node("r", reader, json!({ "database": db, "tableName": "people" })),
+                node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+            ]),
+            json!([main_edge("e", "r", "k")]),
+        ));
+        assert_eq!(read.status, "ok", "{sink} read: {:?}", read.error);
+        let rows = scalar_string(&format!(
+            "SELECT string_agg(id || ':' || coalesce(name, '-') || ':' || CAST(deleted AS BOOLEAN) || ':' \
+             || coalesce(strftime(CAST(deleted_at AS TIMESTAMP), '%Y-%m-%d %H:%M'), '-'), ' ' ORDER BY id) \
+             FROM read_csv_auto('{out}', all_varchar = true)"
+        ));
+        assert_eq!(
+            rows,
+            "1:alice:false:- 2:BOB:false:- 3:carol:true:2026-12-15 10:00 4:dave:false:- 5:erin:false:-",
+            "{sink}"
+        );
+    }
+}
+
+/// An upsert writes each column by name, as the other database sinks do: the
+/// table can hold its columns in another order than the changes, and a column
+/// added to it by hand. An upserted row is written whole, so that column is
+/// left empty on it; a row the changes do not touch keeps its value.
+#[test]
+fn an_upsert_writes_each_column_by_name() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let seed = write_file(tmp.path(), "seed.csv", "name,id,note\nalice,1,kept\nbob,2,kept\n");
+    let changes = write_file(tmp.path(), "changes.csv", "id,name\n2,BOB\n3,carol\n");
+    for (sink, reader) in [("snk.duckdb", "src.duckdb"), ("snk.sqlite", "src.sqlite")] {
+        let db = out_path(tmp.path(), &format!("{}.db", sink.replace('.', "_")));
+        let out = out_path(tmp.path(), &format!("{}.csv", sink.replace('.', "_")));
+        let seeded = engine.execute_pipeline(&doc(
+            json!([
+                node("s", "src.csv", json!({ "path": seed, "hasHeader": true })),
+                node("w", sink, json!({ "database": db, "tableName": "people", "mode": "overwrite" })),
+            ]),
+            json!([main_edge("e", "s", "w")]),
+        ));
+        assert_eq!(seeded.status, "ok", "{sink} seed: {:?}", seeded.error);
+        let applied = engine.execute_pipeline(&doc(
+            json!([
+                node("s", "src.csv", json!({ "path": changes, "hasHeader": true })),
+                node("w", sink, json!({
+                    "database": db, "tableName": "people", "mode": "upsert", "conflictColumns": ["id"]
+                })),
+            ]),
+            json!([main_edge("e", "s", "w")]),
+        ));
+        assert_eq!(applied.status, "ok", "{sink} apply: {:?}", applied.error);
+        let read = engine.execute_pipeline(&doc(
+            json!([
+                node("r", reader, json!({ "database": db, "tableName": "people" })),
+                node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+            ]),
+            json!([main_edge("e", "r", "k")]),
+        ));
+        assert_eq!(read.status, "ok", "{sink} read: {:?}", read.error);
+        let rows = scalar_string(&format!(
+            "SELECT string_agg(id || ':' || name || ':' || coalesce(note, '-'), ' ' ORDER BY CAST(id AS INTEGER)) \
+             FROM read_csv_auto('{out}', all_varchar = true)"
+        ));
+        assert_eq!(rows, "1:alice:kept 2:BOB:- 3:carol:-", "{sink}");
+    }
+}
+
 /// Seed `sink` with ids 1..3, then send it xf.cdc.diff's changes on the sink's
 /// DEFAULT delete value: 2 renamed, 3 removed (which the diff tags "deleted"),
 /// 4 added. Returns the target read back as CSV.
@@ -6403,6 +6514,58 @@ fn iceberg_sink_writes_then_source_reads() {
     assert_eq!(count(&format!("read_csv_auto('{}')", out)), 3);
 }
 
+/// #432: a table with no metadata/version-hint.text is refused by
+/// iceberg_scan unless version guessing is on, and the node could not turn it
+/// on. It can now; left off, the read is still refused.
+#[test]
+fn an_iceberg_table_with_no_version_hint_reads_when_guessing_is_on() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "in.csv", "id,name\n1,alice\n2,bob\n3,carol\n");
+    let table_dir = out_path(tmp.path(), "ice_table");
+    let w = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("w", "snk.iceberg", json!({ "path": table_dir })),
+        ]),
+        json!([main_edge("e", "s", "w")]),
+    ));
+    assert_eq!(w.status, "ok", "iceberg write failed: {:?}", w.error);
+    std::fs::remove_file(Path::new(&table_dir).join("metadata").join("version-hint.text"))
+        .expect("the writer leaves a version hint to remove");
+
+    let read = |props: serde_json::Value, name: &str| {
+        let out = out_path(tmp.path(), name);
+        let r = engine.execute_pipeline(&doc(
+            json!([
+                node("r", "src.iceberg", props),
+                node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+            ]),
+            json!([main_edge("e", "r", "k")]),
+        ));
+        (r, out)
+    };
+    let (off, _) = read(json!({ "path": table_dir }), "off.csv");
+    assert_ne!(off.status, "ok", "read with no hint and guessing off");
+    assert!(format!("{:?}", off.error).contains("version-hint"), "{:?}", off.error);
+
+    let (on, out) = read(json!({ "path": table_dir, "versionGuessing": true }), "on.csv");
+    assert_eq!(on.status, "ok", "read with guessing on failed: {:?}", on.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 3);
+
+    // The safe alternative the field's help names: a metadata file given as
+    // the path is that version, with nothing guessed.
+    let newest = std::fs::read_dir(Path::new(&table_dir).join("metadata"))
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.to_string_lossy().ends_with(".metadata.json"))
+        .max()
+        .expect("a metadata file");
+    let (named, out) = read(json!({ "path": newest.to_string_lossy() }), "named.csv");
+    assert_eq!(named.status, "ok", "read of a named metadata file failed: {:?}", named.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 3);
+}
+
 #[test]
 fn ducklake_sink_then_source_roundtrip() {
     let engine = engine_or_skip!();
@@ -6884,6 +7047,70 @@ fn snk_clickhouse_emits_jsoneachrow_to_insert_endpoint() {
     // NDJSON body: each row on its own line.
     assert!(body.contains("{\"id\":1,\"name\":\"alice\"}"), "expected alice row: {}", body);
     assert!(body.contains("{\"id\":2,\"name\":\"bob\"}"), "expected bob row: {}", body);
+}
+
+/// GHSA-4v3p-f96j-26qp: a ctl.foreach child can take the table it writes from
+/// a row of data. ClickHouse reads a backslash escape inside a quoted name, so a
+/// name ending in a backslash must not swallow the closing backtick.
+#[test]
+fn snk_clickhouse_keeps_a_table_name_one_quoted_name() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let engine = engine_or_skip!();
+    let (tx, rx) = mpsc::channel::<String>();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        for stream in incoming_bounded(&listener, 2) {
+            let mut stream = match stream { Ok(s) => s, Err(_) => break };
+            stream.set_read_timeout(Some(Duration::from_millis(250))).ok();
+            let mut buf = Vec::with_capacity(8192);
+            let mut chunk = [0u8; 4096];
+            for _ in 0..16 {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(_) => break,
+                }
+            }
+            let line = String::from_utf8_lossy(&buf).lines().next().unwrap_or("").to_string();
+            let _ = tx.send(line);
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            let _ = stream.flush();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "in.csv", "id\n1\n");
+    let endpoint = format!("http://127.0.0.1:{}", port);
+    // The statement rides URL-encoded: %60 is a backtick, %5C a backslash.
+    for (database, expected) in [
+        // INSERT INTO `d\`b`.`t\\` FORMAT JSONEachRow
+        (Some("d`b"), "INSERT%20INTO%20%60d%5C%60b%60.%60t%5C%5C%60%20FORMAT%20JSONEachRow"),
+        // INSERT INTO `t\\` FORMAT JSONEachRow
+        (None, "INSERT%20INTO%20%60t%5C%5C%60%20FORMAT%20JSONEachRow"),
+    ] {
+        let mut props = json!({ "endpoint": endpoint, "tableName": "t\\" });
+        if let Some(d) = database {
+            props["database"] = json!(d);
+        }
+        let r = engine.execute_pipeline(&doc(
+            json!([
+                node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+                node("c", "snk.clickhouse", props),
+            ]),
+            json!([main_edge("e", "s", "c")]),
+        ));
+        assert_eq!(r.status, "ok", "clickhouse sink failed: {:?}", r.error);
+        let line = rx.recv_timeout(Duration::from_secs(5)).expect("a ClickHouse request");
+        assert!(line.contains(&format!("/?query={expected} ")), "{database:?}: {line}");
+    }
+    let _ = handle.join();
 }
 
 #[test]
@@ -8088,6 +8315,44 @@ fn snk_databricks_upsert_matches_a_null_key_null_safely() {
     );
 }
 
+/// "Truncate + insert" empties the table, then inserts. The sink read no write
+/// mode but upsert, so every run appended and a reload doubled the table. A run
+/// that produced nothing leaves the table as it was, as every clearing sink does.
+#[test]
+fn snk_databricks_truncate_mode_empties_the_table_first() {
+    let engine = engine_or_skip!();
+    let (port, rx, handle) =
+        statement_stub(2, br#"{"statement_id":"t-1","status":{"state":"SUCCEEDED"}}"#);
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |csv: &str, port: u16| {
+        engine.execute_pipeline(&doc(
+            json!([
+                node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+                node("db", "snk.databricks", json!({
+                    "workspace": "dbc-test.cloud.databricks.com",
+                    "endpoint": format!("http://127.0.0.1:{port}/api/2.0/sql/statements/"),
+                    "pat": "dapi-secret-pat", "warehouseId": "wh-abc123",
+                    "catalog": "main", "schema": "default", "tableName": "users",
+                    "mode": "truncate"
+                })),
+            ]),
+            json!([main_edge("e1", "s", "db")]),
+        ))
+    };
+    let r = run(&write_file(tmp.path(), "in.csv", "id,name\n1,alice\n2,bob\n"), port);
+    assert_eq!(r.status, "ok", "databricks truncate failed: {:?}", r.error);
+    let wait = std::time::Duration::from_secs(5);
+    assert_eq!(rx.recv_timeout(wait).expect("a first statement"), "TRUNCATE TABLE `main`.`default`.`users`");
+    let insert = rx.recv_timeout(wait).expect("the INSERT");
+    let _ = handle.join();
+    assert!(insert.starts_with("INSERT INTO `main`.`default`.`users`"), "got: {insert}");
+
+    // Nothing upstream: no statement at all, so a port nothing listens on will do.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let r = run(&write_file(tmp.path(), "empty.csv", "id,name\n"), closed);
+    assert_eq!(r.status, "ok", "an empty run must leave the table alone: {:?}", r.error);
+}
+
 /// #414 for Snowflake: the key holding a NULL matches with IS NOT DISTINCT FROM,
 /// which Snowflake and its DuckDB-backed emulator both read.
 #[test]
@@ -8122,6 +8387,101 @@ fn snk_snowflake_upsert_matches_a_null_key_null_safely() {
         ),
         "only the key holding a NULL matches null-safely: {stmt}"
     );
+}
+
+/// "Truncate + insert" is a mode the form offers, and the sink refused it as an
+/// unknown writeMode, so a pipeline set to it never ran. It empties the table,
+/// then inserts, as overwrite does.
+#[test]
+fn snk_snowflake_truncate_mode_empties_the_table_first() {
+    let engine = engine_or_skip!();
+    // CREATE TABLE IF NOT EXISTS, the TRUNCATE, then the INSERT.
+    let (port, rx, handle) = statement_stub(3, br#"{"status":"ok"}"#);
+    let tmp = tempfile::tempdir().unwrap();
+    let run = |csv: &str, port: u16| {
+        engine.execute_pipeline(&doc(
+            json!([
+                node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+                node("sf", "snk.snowflake", json!({
+                    "account": "test-account",
+                    "endpoint": format!("http://127.0.0.1:{port}/api/v2/statements"),
+                    "authType": "pat", "pat": "test",
+                    "database": "MYDB", "schema": "PUBLIC", "tableName": "USERS",
+                    "mode": "truncate"
+                })),
+            ]),
+            json!([main_edge("e1", "s", "sf")]),
+        ))
+    };
+    let r = run(&write_file(tmp.path(), "in.csv", "id,name\n1,alice\n2,bob\n"), port);
+    assert_eq!(r.status, "ok", "snowflake truncate failed: {:?}", r.error);
+    let wait = std::time::Duration::from_secs(5);
+    let create = rx.recv_timeout(wait).expect("the CREATE TABLE");
+    assert!(create.starts_with("CREATE TABLE IF NOT EXISTS"), "got: {create}");
+    assert_eq!(rx.recv_timeout(wait).expect("a second statement"), r#"TRUNCATE TABLE "MYDB"."PUBLIC"."USERS""#);
+    let insert = rx.recv_timeout(wait).expect("the INSERT");
+    let _ = handle.join();
+    assert!(insert.starts_with(r#"INSERT INTO "MYDB"."PUBLIC"."USERS""#), "got: {insert}");
+
+    // Nothing upstream: no statement at all, so a port nothing listens on will do.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let r = run(&write_file(tmp.path(), "empty.csv", "id,name\n"), closed);
+    assert_eq!(r.status, "ok", "an empty run must leave the table alone: {:?}", r.error);
+}
+
+/// Asked to, as replication asks, a truncate empties the table for a run with
+/// no rows: a copy of a table the source has emptied leaves it empty. A table
+/// not there yet has nothing to empty and nothing to be made from.
+#[test]
+fn snk_snowflake_empties_the_table_for_no_rows_when_asked() {
+    let engine = engine_or_skip!();
+    let (port, rx, handle) = statement_stub(1, br#"{"status":"ok"}"#);
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "empty.csv", "id,name\n");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("sf", "snk.snowflake", json!({
+                "account": "test-account",
+                "endpoint": format!("http://127.0.0.1:{port}/api/v2/statements"),
+                "authType": "pat", "pat": "test",
+                "database": "MYDB", "schema": "PUBLIC", "tableName": "USERS",
+                "mode": "truncate", "truncateWhenEmpty": true
+            })),
+        ]),
+        json!([main_edge("e1", "s", "sf")]),
+    ));
+    assert_eq!(r.status, "ok", "snowflake failed: {:?}", r.error);
+    let stmt = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the TRUNCATE");
+    let _ = handle.join();
+    assert_eq!(stmt, r#"TRUNCATE TABLE IF EXISTS "MYDB"."PUBLIC"."USERS""#);
+}
+
+/// The same for Databricks, whose tables a pipeline never creates.
+#[test]
+fn snk_databricks_empties_the_table_for_no_rows_when_asked() {
+    let engine = engine_or_skip!();
+    let (port, rx, handle) =
+        statement_stub(1, br#"{"statement_id":"t-2","status":{"state":"SUCCEEDED"}}"#);
+    let tmp = tempfile::tempdir().unwrap();
+    let csv = write_file(tmp.path(), "empty.csv", "id,name\n");
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": csv, "hasHeader": true })),
+            node("db", "snk.databricks", json!({
+                "workspace": "dbc-test.cloud.databricks.com",
+                "endpoint": format!("http://127.0.0.1:{port}/api/2.0/sql/statements/"),
+                "pat": "dapi-secret-pat", "warehouseId": "wh-abc123",
+                "catalog": "main", "schema": "default", "tableName": "users",
+                "mode": "truncate", "truncateWhenEmpty": true
+            })),
+        ]),
+        json!([main_edge("e1", "s", "db")]),
+    ));
+    assert_eq!(r.status, "ok", "databricks failed: {:?}", r.error);
+    let stmt = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the TRUNCATE");
+    let _ = handle.join();
+    assert_eq!(stmt, "TRUNCATE TABLE `main`.`default`.`users`");
 }
 
 #[test]
@@ -8949,6 +9309,117 @@ fn ctl_foreach_runs_subpipeline_per_upstream_row_with_iter_item() {
             user
         );
     }
+}
+
+/// A For Each over the rows in `rows_csv`, running `child` once per row. The
+/// errors the run and its nodes report, in one string.
+fn for_each_over(engine: &DuckdbEngine, dir: &Path, rows_csv: &str, child: Value) -> (String, String) {
+    let rows = write_file(dir, "rows.csv", rows_csv);
+    let child_path = out_path(dir, "child.json");
+    std::fs::write(&child_path, serde_json::to_string(&child).unwrap()).unwrap();
+    let r = engine.execute_pipeline(&doc(
+        json!([
+            node("s", "src.csv", json!({ "path": rows, "hasHeader": true, "delimiter": ",", "quoteChar": "\"" })),
+            node("fe", "ctl.foreach", json!({ "pipelineRef": child_path })),
+        ]),
+        json!([main_edge("e1", "s", "fe")]),
+    ));
+    let errors = format!(
+        "{:?} {:?}",
+        r.error,
+        r.nodes.values().filter_map(|n| n.error.clone()).collect::<Vec<_>>()
+    );
+    (r.status, errors)
+}
+
+/// GHSA-4v3p: a row is data, and stays data inside the child's SQL. Between
+/// single quotes each of its quotes is doubled, so a name with an apostrophe
+/// reads as that name, and a value shaped like more SQL is one string rather
+/// than a column of its own.
+#[test]
+fn a_row_value_between_quotes_stays_one_string_in_the_childs_sql() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "out_");
+    let child = json!({
+        "nodes": [
+            node("q", "src.sql", json!({ "sql": "SELECT '${ITER_ITEM_NAME}' AS name" })),
+            node("k", "snk.csv", json!({ "path": format!("{out}${{ITER_ITEM_ID}}.csv"), "hasHeader": true })),
+        ],
+        "edges": [main_edge("e", "q", "k")],
+    });
+    let (status, errors) =
+        for_each_over(&engine, tmp.path(), "id,name\n1,O'Brien\n2,\"a' AS name, 'b\"\n", child);
+    assert_eq!(status, "ok", "{errors}");
+    for (id, name) in [("1", "O'Brien"), ("2", "a' AS name, 'b")] {
+        let text = std::fs::read_to_string(format!("{out}{id}.csv")).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some("name"), "row {id} is one column: {text}");
+        assert_eq!(lines.next().map(|l| l.trim_matches('"')), Some(name), "{text}");
+    }
+}
+
+/// Outside quotes a row value is read as SQL, so one that could act as SQL is
+/// refused, by name, before the child runs. A plain number still goes in.
+#[test]
+fn a_row_value_outside_quotes_that_could_act_as_sql_is_refused() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "out_");
+    let child = json!({
+        "nodes": [
+            node("q", "src.sql", json!({ "sql": "SELECT ${ITER_ITEM_N} AS n" })),
+            node("k", "snk.csv", json!({ "path": format!("{out}${{ITER_ITEM_ID}}.csv"), "hasHeader": true })),
+        ],
+        "edges": [main_edge("e", "q", "k")],
+    });
+    let (status, errors) = for_each_over(&engine, tmp.path(), "id,n\n1,7\n2,1; SELECT 2\n", child);
+    assert_eq!(status, "error", "{errors}");
+    assert!(errors.contains("ITER_ITEM_N") && errors.contains("refused"), "{errors}");
+    let first = std::fs::read_to_string(format!("{out}1.csv")).unwrap();
+    assert_eq!(first.lines().collect::<Vec<_>>(), ["n", "7"], "{first}");
+    assert!(!std::path::Path::new(&format!("{out}2.csv")).exists());
+}
+
+/// A file path is quoted by the step that writes it, so a row value goes into
+/// it as it is: the file is named O'Brien, not O''Brien.
+#[test]
+fn a_row_value_in_a_file_path_goes_in_as_it_is() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let out = out_path(tmp.path(), "out_");
+    let child = json!({
+        "nodes": [
+            node("q", "src.sql", json!({ "sql": "SELECT 1 AS v" })),
+            node("k", "snk.csv", json!({ "path": format!("{out}${{ITER_ITEM_NAME}}.csv"), "hasHeader": true })),
+        ],
+        "edges": [main_edge("e", "q", "k")],
+    });
+    let (status, errors) = for_each_over(&engine, tmp.path(), "name\nO'Brien\n", child);
+    assert_eq!(status, "ok", "{errors}");
+    assert!(std::path::Path::new(&format!("{out}O'Brien.csv")).exists());
+}
+
+/// A setting Duckle does not know how to quote a value in - here a query that
+/// pushdown hands to Postgres as written, whose escapes are its own - takes no
+/// quote from a row: the child is refused before it connects anywhere.
+#[test]
+fn a_row_value_with_a_quote_is_refused_where_the_quoting_is_not_known() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let child = json!({
+        "nodes": [
+            node("q", "src.postgres", json!({
+                "pushdown": true,
+                "query": "SELECT * FROM people WHERE name = '${ITER_ITEM_NAME}'"
+            })),
+            node("k", "snk.csv", json!({ "path": out_path(tmp.path(), "people.csv"), "hasHeader": true })),
+        ],
+        "edges": [main_edge("e", "q", "k")],
+    });
+    let (status, errors) = for_each_over(&engine, tmp.path(), "name\nO'Brien\n", child);
+    assert_eq!(status, "error", "{errors}");
+    assert!(errors.contains("ITER_ITEM_NAME") && errors.contains("'query'") && errors.contains("refused"), "{errors}");
 }
 
 /// One child pipeline, many table shapes: For Each fills the child's settings
@@ -21211,6 +21682,44 @@ fn inspect_driver_source_fails_honestly() {
     assert!(r.is_err(), "expected an honest error, got {:?}", r.ok());
 }
 
+/// GHSA-fpvx-vmxc-wxxr: a value put in for `${ENV:...}` is a secret because of where it
+/// came from, so neither a failing run nor a failing inspect quotes it, though
+/// it landed in `path`, which is not a secret-looking key. An inspect's error
+/// was returned with nothing redacted at all, so a saved connection's password,
+/// which lands under `password`, is checked there too.
+#[test]
+fn a_value_from_the_environment_is_quoted_by_neither_a_run_nor_an_inspect() {
+    let engine = engine_or_skip!();
+    let tmp = tempfile::tempdir().unwrap();
+    let missing = out_path(tmp.path(), "missing-${ENV:DUCKLE_FPVX_RUN_PROBE}.csv");
+    std::env::set_var("DUCKLE_FPVX_RUN_PROBE", "fpvx-env-value");
+    let mut d = doc(
+        json!([
+            node("s", "src.csv", json!({ "path": missing, "hasHeader": true })),
+            node("k", "snk.csv", json!({ "path": out_path(tmp.path(), "out.csv") })),
+        ]),
+        json!([main_edge("e1", "s", "k")]),
+    );
+    duckle_duckdb_engine::context::apply_env(&mut d);
+    let r = engine.execute_pipeline(&d);
+    let inspected = engine.inspect("csv", json!({ "path": missing }));
+    std::env::remove_var("DUCKLE_FPVX_RUN_PROBE");
+    let with_password =
+        engine.inspect("csv", json!({ "path": out_path(tmp.path(), "fpvx-saved-pw.csv"), "password": "fpvx-saved-pw" }));
+
+    let error = r.error.clone().expect("the run reads a file that is not there");
+    assert!(!error.contains("fpvx-env-value"), "the run quoted the value: {error}");
+    assert!(error.contains("${ENV:DUCKLE_FPVX_RUN_PROBE}"), "{error}");
+    for (id, st) in &r.nodes {
+        assert!(!st.error.as_deref().unwrap_or("").contains("fpvx-env-value"), "{id}: {:?}", st.error);
+    }
+    let inspected = inspected.err().expect("the inspect reads a file that is not there").to_string();
+    assert!(!inspected.contains("fpvx-env-value"), "the inspect quoted the value: {inspected}");
+    assert!(inspected.contains("${ENV:DUCKLE_FPVX_RUN_PROBE}"), "{inspected}");
+    let with_password = with_password.err().expect("not there either").to_string();
+    assert!(!with_password.contains("fpvx-saved-pw"), "the inspect quoted the password: {with_password}");
+}
+
 #[test]
 fn inspect_parquet_regression_still_selects() {
     // Regression: the existing SELECT-based inspect path (formats present in
@@ -26113,6 +26622,44 @@ fn tumble_watermark_does_not_go_backwards() {
         "0 seconds",
     );
     assert_eq!(read_wm(), high, "a batch of older data dragged the watermark back");
+}
+
+/// GHSA-5c3q-5rj8-39vj: a saved watermark's type is spliced into the run's filter, so
+/// one written before the type was checked, or by hand on disk, must stop the
+/// run rather than run: here its SQL would widen the filter to every row. A
+/// type name still filters.
+#[test]
+fn a_saved_watermark_type_that_is_not_a_type_name_stops_the_run() {
+    let engine = engine_or_skip!();
+    let _env = env_guard();
+    let tmp = tempfile::tempdir().unwrap();
+    std::env::set_var("DUCKLE_WORKSPACE", tmp.path());
+    let ws = tmp.path().to_path_buf();
+    let src = write_file(&ws, "in.csv", "id\n1\n2\n3\n4\n5\n");
+    let state = ws.join("state").join("typed").join("i.json");
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    let run = |ty: &str, name: &str| {
+        std::fs::write(&state, json!({ "value": "3", "type": ty }).to_string()).unwrap();
+        let out = out_path(&ws, name);
+        let pipeline = doc(
+            json!([
+                node("s", "src.csv", json!({ "path": src, "hasHeader": true })),
+                node("i", "xf.incremental", json!({ "column": "id" })),
+                node("k", "snk.csv", json!({ "path": out, "hasHeader": true })),
+            ]),
+            json!([main_edge("e1", "s", "i"), main_edge("e2", "i", "k")]),
+        );
+        (engine.execute_pipeline_named(&pipeline, "typed"), out)
+    };
+
+    let (r, out) = run("BIGINT) OR (true", "widened.csv");
+    assert_ne!(r.status, "ok", "the run used a type that is not a type name");
+    assert!(!Path::new(&out).exists(), "rows were written past the mark: {:?}", r.error);
+
+    let (r, out) = run("BIGINT", "typed.csv");
+    assert_eq!(r.status, "ok", "{:?}", r.error);
+    assert_eq!(count(&format!("read_csv_auto('{}')", out)), 2);
+    std::env::remove_var("DUCKLE_WORKSPACE");
 }
 
 /// #273: an operator can move a watermark while a run is in flight - through

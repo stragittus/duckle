@@ -22,6 +22,9 @@
 use duckle_duckdb_engine::format::strip_bom;
 use duckle_duckdb_engine::{load_run_history, DuckdbEngine, PipelineDoc, RunRecord};
 use serde_json::{json, Value};
+use crate::serve_http::{
+    find_subslice, header_authority, header_host, is_loopback_host, split_query, url_decode,
+};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -36,6 +39,8 @@ const SETUP_HTML: &str = include_str!("setup.html");
 /// The page that claims an unclaimed console, and the request behind it.
 const SETUP_PATH: &str = "/setup";
 const SETUP_CLAIM_PATH: &str = "/api/setup/claim";
+/// What an unclaimed server answers, the console and the editor alike.
+const NOT_SET_UP: &str = "this server has not been set up yet. Open /setup to claim it";
 
 use crate::audit;
 use crate::console_auth;
@@ -91,9 +96,10 @@ fn parse_serve_args() -> Result<ServeArgs, String> {
                      --token <secret>       Shared sign-in token (also DUCKLE_CONSOLE_TOKEN)\n\n\
                      On 127.0.0.1 with no accounts the console is open, because reaching it\n\
                      means already being on the machine. On any other --host with no credential\n\
-                     it starts UNCLAIMED: for 15 minutes anyone who can reach it can claim\n\
-                     it and become its administrator. Supply --token, DUCKLE_CONSOLE_TOKEN,\n\
-                     or `duckle-runner console add-user <name> --role ...` to skip that.\n\
+                     it starts UNCLAIMED: for 15 minutes whoever holds the setup code it prints\n\
+                     to its own output can claim it and become its administrator. Supply\n\
+                     --token, DUCKLE_CONSOLE_TOKEN, or `duckle-runner console add-user <name>\n\
+                     --role ...` to skip that.\n\
                      Put it behind a reverse proxy if you need TLS."
                 );
                 std::process::exit(0);
@@ -443,9 +449,10 @@ fn parse_web_args() -> Result<WebArgs, String> {
                     "duckle-runner web - serve the Duckle editor as a web app (spike)\n\n\
                      USAGE:\n    duckle-runner web --dist <dir> [--host <ip>] [--port <n>] [--workspace <dir>] [--token <secret>]\n\n\
                      Same accounts and roles as `duckle-runner serve`: open on 127.0.0.1\n\
-                     with no accounts, and UNCLAIMED on any other --host without a credential,\n\
-                     claimable by anyone who reaches it for 15 minutes. Supply --token,\n\
-                     DUCKLE_CONSOLE_TOKEN, or `console add-user` to skip that window)."
+                     with no accounts, and UNCLAIMED on any other --host without a credential:\n\
+                     for 15 minutes it can be claimed at /setup with the setup code it prints.\n\
+                     Supply --token, DUCKLE_CONSOLE_TOKEN, or `console add-user` to skip that\n\
+                     window."
                 );
                 std::process::exit(0);
             }
@@ -542,7 +549,8 @@ pub fn run_web() -> Result<(), String> {
     reconcile_at_startup(&workspace);
     // The editor writes files, edits connections and runs pipelines, so it is
     // at least as powerful as the console and gets the same rule: loopback is
-    // open, anything else needs a credential before the socket is bound.
+    // open, and anything else needs a credential, or is set up in a browser
+    // with the code it prints, as the console is.
     let token =
         supplied_console_token(args.token.clone(), std::env::var("DUCKLE_CONSOLE_TOKEN").ok())?;
     let console = console_auth::Console::configure(&workspace, &args.host, token.as_deref())?;
@@ -579,11 +587,30 @@ pub fn run_web() -> Result<(), String> {
              Whatever is in it will not run here either; the editor does not run schedules."
         ),
     }
+    const MAX_WEB_CONNECTIONS: usize = 64;
+    let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    struct ConnGuard(Arc<std::sync::atomic::AtomicUsize>);
+    impl Drop for ConnGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
     for stream in listener.incoming() {
         match stream {
-            Ok(s) => {
+            Ok(mut s) => {
+                let prev = active_conns.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                if prev >= MAX_WEB_CONNECTIONS {
+                    active_conns.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+                    let _ = write_reply(
+                        &mut s,
+                        &respond_err("503 Service Unavailable", "server busy"),
+                    );
+                    continue;
+                }
+                let guard = ConnGuard(active_conns.clone());
                 let st = state.clone();
                 std::thread::spawn(move || {
+                    let _guard = guard;
                     if let Err(e) = handle_web(s, &st) {
                         eprintln!("duckle-runner: request error: {}", e);
                     }
@@ -645,7 +672,7 @@ fn web_gate(
     needed: console_auth::Role,
     action: &str,
 ) -> Result<console_auth::Identity, Reply> {
-    if req.method == "POST" && req.path.starts_with("/api/") && !guard_local(req, &state.host) {
+    if !guard_local(req, &state.host) {
         return Err(respond_403("blocked: cross-origin or non-local request"));
     }
     let Some(who) = state.console.identify(req.authorization.as_deref(), req.cookie.as_deref())
@@ -668,10 +695,11 @@ fn handle_web(mut stream: TcpStream, state: &WebState) -> Result<(), String> {
     let req = read_request(&mut stream)?;
     // Server-Sent Events keep the socket: there is no finished response to hand
     // back, so this route is dispatched here rather than through `route_web`.
-    // It is gated FIRST, with the same checks `route_web` applies - running a
-    // caller-supplied pipeline needs at least the operator role.
+    // It is gated FIRST, with the same checks `route_web` applies, and the same
+    // rule for who may run what.
     if req.method == "POST" && req.path == "/api/run_stream" {
-        let who = match web_gate(&req, state, console_auth::Role::Operator, "editor.api") {
+        let needed = editor_run_requirement(&state.workspace, &req.body);
+        let who = match web_gate(&req, state, needed, "editor.api") {
             Ok(w) => w,
             Err(reply) => return write_reply(&mut stream, &reply),
         };
@@ -700,12 +728,15 @@ fn handle_web(mut stream: TcpStream, state: &WebState) -> Result<(), String> {
 
 /// Decide what the editor answers, without touching a socket.
 fn route_web(req: &Request, state: &WebState) -> Reply {
-    // Block cross-origin / non-local state-changing POSTs (CSRF + DNS-rebind).
-    if req.method == "POST" && req.path.starts_with("/api/") && !guard_local(&req, &state.host) {
+    // Block cross-origin / non-local requests (CSRF + DNS-rebind) across API and MCP.
+    if (req.path.starts_with("/api/") || req.path == crate::mcp_http::PATH)
+        && !guard_local(&req, &state.host)
+    {
         return respond_403("blocked: cross-origin or non-local request");
     }
-    // The editor's MCP endpoint, behind the editor's own gate: an operator's, and an
-    // operator may save a pipeline here.
+    // The editor's MCP endpoint, behind the editor's own gate: an operator's. Landing
+    // pipeline code here is an administrator's, as deploying it is on the console
+    // (GHSA-62j4).
     if req.path == crate::mcp_http::PATH {
         return match web_gate(req, state, console_auth::Role::Operator, "mcp") {
             Ok(who) => {
@@ -713,7 +744,7 @@ fn route_web(req: &Request, state: &WebState) -> Reply {
                     workspace: &state.workspace,
                     duckdb: &state.duckdb,
                     gates: &state.run_lock,
-                    author: console_auth::Role::Operator,
+                    author: console_auth::Role::Admin,
                 };
                 crate::mcp_http::serve(&req.method, &req.body, &who, &mount)
             }
@@ -725,7 +756,13 @@ fn route_web(req: &Request, state: &WebState) -> Reply {
         if let Some(reply) = probe_reply(&req.path, &state.workspace, None) {
             return reply;
         }
-        return web_sign_in(state, &req);
+        if let Some(reply) = setup_route(req, &state.console, &state.workspace) {
+            return reply;
+        }
+        if req.method == "POST" && req.path == "/api/session" {
+            return web_sign_in(state, &req);
+        }
+        return respond_err("404 Not Found", "not found");
     }
     // Parse the route ONCE, here, and let both the gate and the dispatcher use
     // the result. They used to parse the path separately - the gate with
@@ -739,19 +776,42 @@ fn route_web(req: &Request, state: &WebState) -> Reply {
     let cmd = req.path.strip_prefix("/api/cmd/");
     let fs_op = req.path.strip_prefix("/api/fs/");
 
-    // The editor has no read-only mode: opening it means loading a workspace to
-    // change it, so the whole surface needs operator. Anything touching
-    // connections, which is to say credentials, needs admin.
+    // Opening the editor needs operator, and an operator runs what is saved, as on
+    // the console (GHSA-62j4). Handing the server something new to run, to dial or
+    // to keep is an author's act, which needs admin, as deploying does there.
+    // Anything touching connections, which is to say credentials, needs admin.
     let needed = match cmd {
         Some(c) if c.starts_with("connection") => console_auth::Role::Admin,
         // A replication definition holds connection details, and a reset or
         // remove throws away what a task captured: admin, as on the console.
         Some("replication_save" | "replication_destroy") => console_auth::Role::Admin,
+        Some("run_pipeline") => editor_run_requirement(&state.workspace, &req.body),
+        // What fires, the plans a schedule fires, and the SQL a test case
+        // asserts with.
+        Some("schedule_upsert" | "schedule_delete" | "plans_save" | "plans_delete" | "tests_save") => {
+            console_auth::Role::Admin
+        }
+        // Binding a node's SQL runs it in DuckDB, and Browse and a live drift
+        // check connect to whatever the node names, with secrets this server
+        // resolves.
+        Some("analyze_node_sql" | "source_tables") => console_auth::Role::Admin,
+        Some("pipeline_trust_report") if checks_drift(&req.body) => console_auth::Role::Admin,
+        // Every file in the workspace is part of what runs: its pipelines,
+        // connections and tests, and the settings whose context file every run
+        // reads (#424). Reading them is an operator's; changing them is not.
+        _ if matches!(fs_op, Some("write" | "mkdir" | "remove")) => console_auth::Role::Admin,
+        // Inspecting a source runs the query it is given.
+        _ if req.path == "/api/inspect" => console_auth::Role::Admin,
         _ => console_auth::Role::Operator,
     };
     let action = if req.path.starts_with("/api/") { "editor.api" } else { "editor.open" };
     let who = state.console.identify(req.authorization.as_deref(), req.cookie.as_deref());
     let Some(who) = who else {
+        // As on the console: until somebody sets the server up there is no
+        // account to sign in with, so a sign-in page would be a dead end.
+        if state.console.mode() == console_auth::Mode::Unclaimed {
+            return respond_err("503 Service Unavailable", NOT_SET_UP);
+        }
         audit::record(&state.workspace, None, action, &req.path, audit::Outcome::Unauthenticated);
         if req.method == "GET" && !req.path.starts_with("/api/") {
             return respond("401 Unauthorized", "text/html; charset=utf-8", SIGNIN_HTML.as_bytes());
@@ -852,8 +912,8 @@ fn dispatch_fs(state: &WebState, op: &str, body: &[u8]) -> Reply {
 }
 
 /// Resolve `path` (absolute or relative) and ensure it stays inside the
-/// workspace. Lexical normalization (no symlink follow needed) is enough since
-/// we only ever read/write plain files the editor created.
+/// workspace even after following symlinks (including for not-yet-existing
+/// write targets via their longest existing ancestor).
 pub(crate) fn confine_to_workspace(workspace: &Path, path: &str) -> Result<PathBuf, String> {
     if path.is_empty() {
         return Err("path required".into());
@@ -872,6 +932,37 @@ pub(crate) fn confine_to_workspace(workspace: &Path, path: &str) -> Result<PathB
             other => normalized.push(other.as_os_str()),
         }
     }
+    // Resolve symlinks: canonicalize the longest existing ancestor and re-join
+    // the non-existing tail. Reject dangling symlinks (symlink_metadata ok,
+    // canonicalize err) because writing through one could create a file outside
+    // the workspace.
+    let canon_ws = workspace.canonicalize().unwrap_or_else(|_| workspace.to_path_buf());
+    let mut cur = normalized.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let resolved = loop {
+        match cur.canonicalize() {
+            Ok(mut base) => {
+                for part in tail.into_iter().rev() {
+                    base.push(part);
+                }
+                break base;
+            }
+            Err(_) => {
+                if cur.symlink_metadata().is_ok() {
+                    return Err("path escapes the workspace".into());
+                }
+                match cur.file_name() {
+                    Some(name) => {
+                        tail.push(name.to_os_string());
+                        if !cur.pop() {
+                            break normalized.clone();
+                        }
+                    }
+                    None => break normalized.clone(),
+                }
+            }
+        }
+    };
     // Compare normalized strings: tolerate \ vs /, the \\?\ prefix, and (on
     // Windows) case so the browser-built path matches the server workspace.
     let norm = |p: &Path| {
@@ -884,7 +975,7 @@ pub(crate) fn confine_to_workspace(workspace: &Path, path: &str) -> Result<PathB
     // A plain prefix test lets a SIBLING through: with a workspace of `/srv/duckle`,
     // the string `/srv/duckle-backup/x` starts with it. Require the boundary to fall
     // on a separator, or the paths to be equal.
-    let (n, w) = (norm(&normalized), norm(workspace));
+    let (n, w) = (norm(&resolved), norm(&canon_ws));
     if !(n == w || n.starts_with(&format!("{w}/"))) {
         return Err("path escapes the workspace".into());
     }
@@ -898,10 +989,14 @@ pub(crate) fn confine_to_workspace(workspace: &Path, path: &str) -> Result<PathB
         || rel.starts_with(".duckle/keys/")
         || rel == ".duckle/secrets"
         || rel.starts_with(".duckle/secrets/")
+        || rel == ".duckle/console.db"
+        || rel.starts_with(".duckle/console.db-")
+        || rel == ".duckle/accounts.json"
+        || rel.starts_with(".duckle/accounts.json.")
     {
         return Err("that path holds key material and is not reachable through the file API".into());
     }
-    Ok(normalized)
+    Ok(resolved)
 }
 
 /// The body of the two connection-secret commands, split out from the socket
@@ -1011,6 +1106,12 @@ fn dispatch_cmd(state: &WebState, who: &console_auth::Identity, cmd: &str, body:
                 Ok(d) => d,
                 Err(e) => return respond_err("400 Bad Request", &format!("bad pipeline: {}", e)),
             };
+            if !who.role.allows(console_auth::Role::Admin) {
+                match saved_run_of(&state.workspace, &args) {
+                    Some(saved) => doc = saved,
+                    None => return respond_403(SAVED_RUNS_ONLY),
+                }
+            }
             // Saved Salesforce connection refs resolve server-side against this
             // workspace (#166 stage 2) - the browser never sees the secret.
             if let Err(e) = duckle_secrets::resolve_connection_refs(&state.workspace, &mut doc.nodes) {
@@ -1385,7 +1486,7 @@ fn dispatch_cmd(state: &WebState, who: &console_auth::Identity, cmd: &str, body:
         "pipeline_trust_report" => {
             let args: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
             let pipeline = args.get("pipeline").cloned().unwrap_or(Value::Null);
-            let check_drift = args.get("checkDrift").and_then(|v| v.as_bool()).unwrap_or(false);
+            let check_drift = checks_drift(body);
             if check_drift {
                 if let Ok(mut doc) = serde_json::from_value::<PipelineDoc>(pipeline.clone()) {
                     duckle_duckdb_engine::context::apply_workspace_context_then_time(&mut doc, &state.workspace);
@@ -1543,6 +1644,69 @@ fn editor_state_name(workspace: &Path, args: &Value) -> Option<String> {
     )
 }
 
+/// GHSA-62j4: the role an editor run needs. Running a pipeline as it is saved is
+/// an operator's, as it is on the console. Any other run hands the server steps
+/// to execute, and every step is code - a query, a sink's path, a command - so
+/// it is an author's act, which on this server is an administrator's.
+fn editor_run_requirement(workspace: &Path, body: &[u8]) -> console_auth::Role {
+    let args: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    match saved_run_of(workspace, &args) {
+        Some(_) => console_auth::Role::Operator,
+        None => console_auth::Role::Admin,
+    }
+}
+
+/// Why an operator's editor run was refused, when the page and the saved file
+/// stopped agreeing between the gate and the run.
+const SAVED_RUNS_ONLY: &str =
+    "an operator runs a pipeline as it is saved; running an unsaved or edited one needs the admin role";
+
+/// The saved pipeline an editor run is a run of: the file its id names, when the
+/// page shows the same steps and links. The page's copy is never what runs for an
+/// operator. The editor fills its placeholders in before sending it, so a step's
+/// settings cannot be compared, and the saved file is resolved here instead, as
+/// a console run is. None for a pipeline never saved, or one whose steps or links
+/// have changed since.
+fn saved_run_of(workspace: &Path, args: &Value) -> Option<PipelineDoc> {
+    let id = args.get("pipelineId").and_then(Value::as_str).filter(|id| plain_file_name(id))?;
+    let text = std::fs::read_to_string(workspace.join("pipelines").join(format!("{id}.json"))).ok()?;
+    let saved: PipelineDoc = serde_json::from_str(strip_bom(&text)).ok()?;
+    let sent: PipelineDoc = serde_json::from_value(args.get("pipeline")?.clone()).ok()?;
+    (graph_of(&sent) == graph_of(&saved)).then_some(saved)
+}
+
+/// Which step is which component, whether it is switched off, and what feeds
+/// what, in order, so the order the editor holds them in does not count.
+type Graph = (Vec<(String, String, bool)>, Vec<(String, String, String, String)>);
+
+fn graph_of(doc: &PipelineDoc) -> Graph {
+    let mut steps: Vec<_> = doc
+        .nodes
+        .iter()
+        .map(|n| (n.id.clone(), n.data.component_id.clone().unwrap_or_default(), n.data.disabled.unwrap_or(false)))
+        .collect();
+    let mut links: Vec<_> = doc
+        .edges
+        .iter()
+        .map(|e| {
+            let handle = |h: &Option<String>| h.clone().unwrap_or_default();
+            (e.source.clone(), handle(&e.source_handle), e.target.clone(), handle(&e.target_handle))
+        })
+        .collect();
+    steps.sort();
+    links.sort();
+    (steps, links)
+}
+
+/// Does a trust report ask for a live drift check? One reading, for the gate and
+/// the command both.
+fn checks_drift(body: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|args| args.get("checkDrift").and_then(Value::as_bool))
+        .unwrap_or(false)
+}
+
 /// A value from the browser that may name a file: not empty, not `.` or `..`,
 /// and with no separator, drive colon or NUL.
 fn plain_file_name(s: &str) -> bool {
@@ -1594,6 +1758,12 @@ fn run_stream(
             return write_reply(stream, &respond_err("400 Bad Request", &msg));
         }
     };
+    if !who.role.allows(console_auth::Role::Admin) {
+        match saved_run_of(&state.workspace, &args) {
+            Some(saved) => doc = saved,
+            None => return write_reply(stream, &respond_403(SAVED_RUNS_ONLY)),
+        }
+    }
     // Saved Salesforce connection refs resolve server-side against this
     // workspace (#166 stage 2) - the browser never sees the secret.
     if let Err(e) = duckle_secrets::resolve_connection_refs(&state.workspace, &mut doc.nodes) {
@@ -1680,19 +1850,12 @@ fn run_stream(
 ///
 /// The workspace and the DuckDB binary are this server's, whatever the request
 /// says: an editor user points the swarm at a goal, not at a folder.
-/// Who may start a swarm. Its agents build and run pipelines in this
-/// workspace, as an operator may. A replication swarm's agents also save and
-/// reset a replication task, which only an administrator may do on
-/// /api/replications/definition and /destroy. A kind this server does not
-/// know is held to that stricter rule.
+/// Who may start a swarm: an administrator, whatever its kind. A pipeline
+/// swarm's agents write pipeline files and run them, and a replication swarm's
+/// save and reset a replication task, and each of those is an author's act
+/// (GHSA-62j4), as it is on /api/deploy and /api/replications/definition.
 fn swarm_gate(req: &Request, state: &WebState) -> Result<console_auth::Identity, Reply> {
-    let kind = serde_json::from_slice::<Value>(&req.body).ok().and_then(|v| v.get("kind").cloned());
-    let needed = match kind {
-        None | Some(Value::Null) => console_auth::Role::Operator,
-        Some(Value::String(k)) if k == "pipeline" => console_auth::Role::Operator,
-        Some(_) => console_auth::Role::Admin,
-    };
-    web_gate(req, state, needed, "editor.api")
+    web_gate(req, state, console_auth::Role::Admin, "editor.api")
 }
 
 /// The request the swarm gets: the page's, run in this server's workspace with
@@ -1834,11 +1997,12 @@ const MAX_BODY: usize = 32 << 20;
 fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     // Both directions: a client that stops reading must not pin the thread on
     // a blocked write either.
-    let _ = stream.set_read_timeout(Some(READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(READ_TIMEOUT));
+    stream.set_read_timeout(Some(READ_TIMEOUT)).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(READ_TIMEOUT)).map_err(|e| e.to_string())?;
     // Read until the end of headers (\r\n\r\n), then the body by Content-Length.
     let mut buf = Vec::with_capacity(2048);
     let mut tmp = [0u8; 2048];
+    let mut scanned = 0usize;
     let header_end;
     loop {
         let n = stream.read(&mut tmp).map_err(|e| e.to_string())?;
@@ -1846,11 +2010,13 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
             return Err("connection closed before request".into());
         }
         buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-            header_end = pos;
+        let start = scanned.saturating_sub(3);
+        if let Some(rel) = find_subslice(&buf[start..], b"\r\n\r\n") {
+            header_end = start + rel;
             break;
         }
-        if buf.len() > 1 << 20 {
+        scanned = buf.len();
+        if buf.len() > 64 * 1024 {
             return Err("request headers too large".into());
         }
     }
@@ -1863,6 +2029,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     let (path, query) = split_query(&raw_target);
 
     let mut content_length = 0usize;
+    let mut saw_content_length = false;
     let mut origin = None;
     let mut host = None;
     let mut authorization = None;
@@ -1871,8 +2038,17 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
-            if key.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+            if key.eq_ignore_ascii_case("transfer-encoding") {
+                return Err("Transfer-Encoding is not supported".into());
+            } else if key.eq_ignore_ascii_case("content-length") {
+                if saw_content_length {
+                    return Err("duplicate Content-Length header".into());
+                }
+                saw_content_length = true;
+                content_length = v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| "invalid Content-Length header".to_string())?;
             } else if key.eq_ignore_ascii_case("origin") {
                 origin = Some(v.trim().to_string());
             } else if key.eq_ignore_ascii_case("host") {
@@ -1901,19 +2077,7 @@ fn read_request(stream: &mut TcpStream) -> Result<Request, String> {
     Ok(Request { method, path, query, origin, host, authorization, cookie, forwarded_proto, body })
 }
 
-/// Host part of an Origin/Host header value (drop scheme, port, path, ipv6 []).
-fn header_host(s: &str) -> &str {
-    let s = s.trim();
-    let s = s
-        .strip_prefix("http://")
-        .or_else(|| s.strip_prefix("https://"))
-        .unwrap_or(s);
-    let s = s.split('/').next().unwrap_or(s);
-    if let Some(rest) = s.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or(rest);
-    }
-    s.rsplit_once(':').map(|(h, _)| h).unwrap_or(s)
-}
+
 
 /// What to tell an operator starting the editor, about schedules it will not run.
 ///
@@ -2007,9 +2171,7 @@ pub fn is_public_route(method: &str, path: &str) -> bool {
     PUBLIC_ROUTES.contains(&(method, path))
 }
 
-fn is_loopback_host(h: &str) -> bool {
-    matches!(h, "127.0.0.1" | "localhost" | "::1")
-}
+
 
 /// Whether a state-changing POST is allowed. Closes the no-auth CSRF /
 /// DNS-rebinding gap that the web server otherwise has: a cross-origin Origin
@@ -2019,6 +2181,8 @@ fn is_loopback_host(h: &str) -> bool {
 /// guarded; a 0.0.0.0 / explicit-IP bind is an opted-in remote exposure (the
 /// startup banner already warns "no authentication"), so only the cross-origin
 /// check applies there.
+
+
 fn guard_local(req: &Request, bind_host: &str) -> bool {
     let bound_loopback = is_loopback_host(bind_host);
     if bound_loopback {
@@ -2030,8 +2194,12 @@ fn guard_local(req: &Request, bind_host: &str) -> bool {
     }
     if let Some(o) = req.origin.as_deref() {
         let oh = header_host(o);
-        let same_as_host = req.host.as_deref().map(header_host) == Some(oh);
-        if !(is_loopback_host(oh) || oh == bind_host || same_as_host) {
+        let same_origin = req
+            .host
+            .as_deref()
+            .map(|h| header_authority(h).eq_ignore_ascii_case(header_authority(o)))
+            .unwrap_or(false);
+        if !(same_origin || (!bound_loopback && oh == bind_host)) {
             return false;
         }
     }
@@ -2039,60 +2207,7 @@ fn guard_local(req: &Request, bind_host: &str) -> bool {
 }
 
 
-fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    hay.windows(needle.len()).position(|w| w == needle)
-}
 
-fn split_query(target: &str) -> (String, HashMap<String, String>) {
-    let mut q = HashMap::new();
-    let (path, qs) = match target.split_once('?') {
-        Some((p, s)) => (p.to_string(), s),
-        None => (target.to_string(), ""),
-    };
-    for pair in qs.split('&').filter(|s| !s.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        q.insert(url_decode(k), url_decode(v));
-    }
-    (path, q)
-}
-
-fn url_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'%' if i + 2 < bytes.len() => {
-                let h = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]));
-                if let (Some(a), Some(b)) = h {
-                    out.push(a * 16 + b);
-                    i += 3;
-                    continue;
-                }
-                out.push(b'%');
-                i += 1;
-            }
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            c => {
-                out.push(c);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).to_string()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
 
 /// One HTTP response, built rather than written.
 ///
@@ -2431,10 +2546,7 @@ fn authorize(req: &Request, state: &State) -> Access {
             || (req.method == "POST" && req.path == SETUP_CLAIM_PATH)
             || (req.method == "GET" && req.path == HEALTH_PATH);
         if !setting_up {
-            return Access::Refused(respond_err(
-                "503 Service Unavailable",
-                "this server has not been set up yet. Open /setup to claim it",
-            ));
+            return Access::Refused(respond_err("503 Service Unavailable", NOT_SET_UP));
         }
         return Access::Public;
     }
@@ -2510,17 +2622,21 @@ fn oidc_route(req: &Request, state: &State) -> Reply {
         // saying "unauthorised" would suggest there is one to get past.
         return respond_err("404 Not Found", "this server has no OIDC login configured");
     };
-    // Discovered lazily and cached, so a provider that is briefly unavailable
-    // delays a login rather than preventing the server from starting.
-    let endpoints = {
-        let mut slot = state.oidc_endpoints.lock().unwrap_or_else(|p| p.into_inner());
-        if slot.is_none() {
-            match crate::oidc::discover(&cfg.issuer) {
-                Ok(e) => *slot = Some(e),
-                Err(e) => return respond_err("502 Bad Gateway", &e),
+    // Discovered lazily and cached, without holding the mutex across network I/O.
+    let cached = state
+        .oidc_endpoints
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone();
+    let endpoints = match cached {
+        Some(e) => e,
+        None => match crate::oidc::discover(&cfg.issuer) {
+            Ok(e) => {
+                let mut slot = state.oidc_endpoints.lock().unwrap_or_else(|p| p.into_inner());
+                slot.get_or_insert(e).clone()
             }
-        }
-        slot.clone().expect("just discovered")
+            Err(e) => return respond_err("502 Bad Gateway", &e),
+        },
     };
 
     if req.path == OIDC_LOGIN_PATH {
@@ -2672,13 +2788,22 @@ fn public_route(req: &Request, state: &State) -> Reply {
     if req.path == OIDC_LOGIN_PATH || req.path == OIDC_CALLBACK_PATH {
         return oidc_route(req, state);
     }
+    if let Some(reply) = setup_route(req, &state.console, &state.workspace) {
+        return reply;
+    }
+    sign_in(state, req)
+}
+
+/// The setup page and the claim behind it. Whichever server an unclaimed one is,
+/// the console or the editor, it printed a setup code and said to open it.
+fn setup_route(req: &Request, console: &console_auth::Console, workspace: &Path) -> Option<Reply> {
     if req.method == "GET" && req.path == SETUP_PATH {
         // A console that is already set up has no setup page, and saying so is friendlier
         // than serving a form that will refuse whatever is typed into it.
-        if state.console.mode() != console_auth::Mode::Unclaimed {
-            return respond_err("410 Gone", "this server has already been set up");
+        if console.mode() != console_auth::Mode::Unclaimed {
+            return Some(respond_err("410 Gone", "this server has already been set up"));
         }
-        return respond("200 OK", "text/html; charset=utf-8", SETUP_HTML.as_bytes());
+        return Some(respond("200 OK", "text/html; charset=utf-8", SETUP_HTML.as_bytes()));
     }
     if req.method == "POST" && req.path == SETUP_CLAIM_PATH {
         let body: Value = serde_json::from_slice(&req.body).unwrap_or(json!({}));
@@ -2687,11 +2812,11 @@ fn public_route(req: &Request, state: &State) -> Reply {
         // Reaching the port is not enough; reading the log is what proves the
         // claimant is the operator.
         let code = body.get("code").and_then(|v| v.as_str()).unwrap_or("");
-        return match state.console.claim(label, code) {
+        return Some(match console.claim(label, code) {
             Ok(token) => {
                 // Worth an audit line of its own: this is the moment the server acquired
                 // an owner, and it is the one event with nobody to attribute it to yet.
-                audit::record(&state.workspace, None, "console.claimed", label, audit::Outcome::Allowed);
+                audit::record(workspace, None, "console.claimed", label, audit::Outcome::Allowed);
                 eprintln!("duckle-runner: claimed by '{label}'; setup is closed");
                 respond_json(&json!({ "token": token, "label": label, "role": "admin" }))
             }
@@ -2700,7 +2825,7 @@ fn public_route(req: &Request, state: &State) -> Reply {
             // would want to see in the audit log rather than infer from silence.
             Err(e) => {
                 audit::record(
-                    &state.workspace,
+                    workspace,
                     None,
                     "console.claim_refused",
                     label,
@@ -2708,9 +2833,9 @@ fn public_route(req: &Request, state: &State) -> Reply {
                 );
                 respond_err("409 Conflict", &e)
             }
-        };
+        });
     }
-    sign_in(state, req)
+    None
 }
 
 #[allow(dead_code)]
@@ -2931,7 +3056,10 @@ fn dispatch_console(req: &Request, state: &Arc<State>, who: console_auth::Identi
             }
         }
         ("GET", "/api/schedules") => match load_schedules(state) {
-            Ok(v) => respond_json(&v),
+            Ok(mut v) => {
+                mask_schedule_secrets(&state.workspace, &mut v);
+                respond_json(&v)
+            }
             Err(e) => respond_err("500 Internal Server Error", &e),
         },
         ("POST", "/api/schedules") => {
@@ -2942,7 +3070,12 @@ fn dispatch_console(req: &Request, state: &Arc<State>, who: console_auth::Identi
             }
         }
         ("GET", "/api/plans") => match duckle_duckdb_engine::plans::load(&state.workspace) {
-            Ok(plans) => respond_json(&json!({ "plans": plans })),
+            Ok(mut plans) => {
+                for plan in &mut plans {
+                    duckle_duckdb_engine::plans::mask_secrets(&state.workspace, plan);
+                }
+                respond_json(&json!({ "plans": plans }))
+            }
             Err(e) => respond_err("500 Internal Server Error", &e),
         },
         ("POST", "/api/plans") => {
@@ -3452,7 +3585,8 @@ fn last_run(workspace: &Path, id: &str) -> Option<RunRecord> {
 fn api_pipelines(state: &State) -> Value {
     // A broken store must not take the pipeline list down with it; the
     // Schedules view reports the reason on its own.
-    let scheds = load_schedules(state).unwrap_or_else(|_| json!({}));
+    let mut scheds = load_schedules(state).unwrap_or_else(|_| json!({}));
+    mask_schedule_secrets(&state.workspace, &mut scheds);
     let names = repo_names(&state.workspace);
     let items: Vec<Value> = discover_pipelines(&state.workspace)
         .into_iter()
@@ -3878,6 +4012,31 @@ fn legacy_schedules_path(workspace: &Path) -> PathBuf {
     workspace.join("panel-schedules.json")
 }
 
+/// GHSA-794c-v37x-xxxx: the schedules as a response shows them. [`load_schedules`] is
+/// what the scheduler reads too, so it keeps the values. Here a value bound to
+/// a parameter its pipeline declares secret reads as `***`, as a run's record
+/// has it, and a schedule whose pipeline cannot be read has every value
+/// hidden, since nothing says which are safe to show.
+fn mask_schedule_secrets(workspace: &Path, schedules: &mut Value) {
+    use duckle_duckdb_engine::params;
+    let declared: HashMap<String, std::collections::BTreeSet<String>> = discover_pipelines(workspace)
+        .into_iter()
+        .filter_map(|(_, id, doc)| {
+            let schema: params::Schema =
+                serde_json::from_value(doc.get("parameters").cloned().unwrap_or_else(|| json!({}))).ok()?;
+            Some((id, params::secret_names(&schema)))
+        })
+        .collect();
+    for (pipeline, schedule) in schedules.as_object_mut().into_iter().flatten() {
+        let secrets = declared.get(pipeline);
+        for (name, value) in schedule.get_mut("params").and_then(Value::as_object_mut).into_iter().flatten() {
+            if secrets.is_none_or(|s| s.contains(name)) {
+                *value = json!(params::MASKED);
+            }
+        }
+    }
+}
+
 /// The console's view of the shared store, one entry per pipeline id:
 /// `{ "enabled": bool, "intervalSeconds": n, "intervalMinutes": n, "cron": "<expr>" }`.
 /// A non-empty `cron` takes precedence over the interval (#132).
@@ -4193,6 +4352,30 @@ fn save_schedule_at(workspace: &Path, body: &Value) -> Result<Value, String> {
         duckle_duckdb_engine::schedules::ScheduleKind::Interval { seconds }
     };
     let pipeline_id = id.to_string();
+    // GHSA-794c-v37x-xxxx: a read shows a secret as ***, so a save that sends back what it
+    // read means the value already stored. One with nothing stored behind it is
+    // refused rather than saved as a value of three stars.
+    let masked = duckle_duckdb_engine::params::MASKED;
+    let params = match params {
+        Some(mut values) if values.values().any(|v| v == masked) => {
+            let stored = duckle_duckdb_engine::schedules::load(workspace)?
+                .into_iter()
+                .find(|s| {
+                    s.pipeline_id == pipeline_id
+                        && !matches!(s.kind, duckle_duckdb_engine::schedules::ScheduleKind::FileWatch { .. })
+                })
+                .and_then(|s| s.params)
+                .unwrap_or_default();
+            for (name, value) in values.iter_mut().filter(|(_, v)| *v == masked) {
+                *value = stored
+                    .get(name)
+                    .cloned()
+                    .ok_or_else(|| format!("{name} is {masked} and the schedule holds no value for it: type it again"))?;
+            }
+            Some(values)
+        }
+        other => other,
+    };
     // A plan's pipelines each have their own contract, so a plan schedule cannot
     // carry one set of values for them yet. Checked against the plan the schedule
     // will have after this save, not only the one this request names.
@@ -5870,14 +6053,22 @@ async fn console_authed(
     request: axum::extract::Request,
 ) -> axum::response::Response {
     let (parts, body) = request.into_parts();
-    let bytes = axum::body::to_bytes(body, MAX_BODY).await.unwrap_or_default();
+    let bytes = match axum::body::to_bytes(body, MAX_BODY).await {
+        Ok(b) => b,
+        Err(_) => {
+            return respond_err("413 Payload Too Large", "request body exceeds maximum size")
+                .into_response();
+        }
+    };
     let req = request_from_parts(&parts, bytes.to_vec());
     // A handler can run a pipeline, which blocks for as long as the pipeline takes, so it
     // does not belong on a thread the runtime needs for accepting connections.
     match tokio::task::spawn_blocking(move || dispatch_console(&req, &state, caller.0)).await {
         Ok(reply) => reply.into_response(),
-        Err(e) => respond_err("500 Internal Server Error", &format!("handler panicked: {e}"))
-            .into_response(),
+        Err(e) => {
+            eprintln!("console handler panicked: {e}");
+            respond_err("500 Internal Server Error", "request failed").into_response()
+        }
     }
 }
 
@@ -5888,7 +6079,13 @@ async fn console_public(
     request: axum::extract::Request,
 ) -> axum::response::Response {
     let (parts, body) = request.into_parts();
-    let bytes = axum::body::to_bytes(body, MAX_BODY).await.unwrap_or_default();
+    let bytes = match axum::body::to_bytes(body, MAX_BODY).await {
+        Ok(b) => b,
+        Err(_) => {
+            return respond_err("413 Payload Too Large", "request body exceeds maximum size")
+                .into_response();
+        }
+    };
     let req = request_from_parts(&parts, bytes.to_vec());
     match authorize(&req, &state) {
         Access::Refused(reply) => reply.into_response(),
@@ -6255,6 +6452,116 @@ mod tests {
         super::fire_schedule(&state, "regional", &cfg, &pipes, super::RunGuard::Take);
         assert!(ws.join("out").join("us.csv").exists(), "the bound value did not reach the run");
         assert!(!ws.join("out").join("eu.csv").exists(), "the run fell back to the default");
+    }
+
+    /// GHSA-fpvx-vmxc-wxxr: a value the run took from secrets.env is a secret because of
+    /// where it came from. Quoted by a failing run in a property that is not
+    /// secret-looking, it reached the run history and the run log, both of which
+    /// a viewer reads, while the same value from a secret context variable was
+    /// redacted.
+    #[test]
+    fn a_value_from_secrets_env_is_redacted_from_what_a_viewer_reads() {
+        let Some(bin) = std::env::var("DUCKLE_DUCKDB_BIN").ok().filter(|b| std::path::Path::new(b).exists())
+        else {
+            eprintln!("skipping: set DUCKLE_DUCKDB_BIN");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = super::plain_workspace(tmp.path());
+        std::fs::create_dir_all(ws.join("pipelines")).unwrap();
+        // In the file only, never in this process's environment.
+        std::fs::write(ws.join("secrets.env"), "DUCKLE_FPVX_FILE_TOKEN=fpvx-file-value\n").unwrap();
+        std::fs::write(ws.join("pipelines").join("leaky.json"), r#"{"nodes":[
+          {"id":"s","position":{"x":0,"y":0},"data":{"label":"s","componentId":"src.csv","properties":{"path":"${workspace}/missing-${ENV:DUCKLE_FPVX_FILE_TOKEN}.csv","hasHeader":true}}},
+          {"id":"k","position":{"x":0,"y":0},"data":{"label":"k","componentId":"snk.csv","properties":{"path":"${workspace}/out.csv"}}}],
+         "edges":[{"id":"e","source":"s","target":"k"}]}"#).unwrap();
+        let store = crate::auth_store::AuthStore::open(&ws).unwrap();
+        let operator = store.create_api_key("operator", console_auth::Role::Operator, None).unwrap();
+        let viewer = store.create_api_key("viewer", console_auth::Role::Viewer, None).unwrap();
+        let state = std::sync::Arc::new(State {
+            console: console_auth::Console::configure(&ws, "0.0.0.0", Some("s3cret")).unwrap(),
+            host: "0.0.0.0".into(),
+            ..std::sync::Arc::try_unwrap(local_state_using(&ws, std::path::PathBuf::from(bin))).ok().unwrap()
+        });
+
+        let mut run = request("POST", "/api/run", Some(&format!("Bearer {operator}")));
+        run.body = serde_json::to_vec(&serde_json::json!({ "file": "pipelines/leaky.json" })).unwrap();
+        let ran = route_console(&run, &state);
+        let ran = String::from_utf8(ran.body).unwrap();
+        assert!(ran.contains(r#""status":"error""#), "the run was meant to fail: {ran}");
+        let read = |path: &str, query: &[(&str, &str)]| {
+            let mut req = request("GET", path, Some(&format!("Bearer {viewer}")));
+            req.query = query.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let reply = route_console(&req, &state);
+            assert_eq!(reply.code(), 200, "{path}");
+            String::from_utf8(reply.body).unwrap()
+        };
+        let runs = read("/api/runs", &[]);
+        for (what, body) in [("the run's reply", &ran), ("/api/runs", &runs), ("/api/log", &read("/api/log", &[("id", "leaky")]))] {
+            assert!(!body.contains("fpvx-file-value"), "{what} quoted the secret: {body}");
+        }
+        assert!(runs.contains("${ENV:DUCKLE_FPVX_FILE_TOKEN}"), "the error no longer says what it could not read: {runs}");
+    }
+
+    /// GHSA-794c-v37x-xxxx: a value bound to a parameter its pipeline declares secret
+    /// came back as stored from the schedule, pipeline and plan reads, to any
+    /// signed-in role, while a run's record showed it as ***. The reads show
+    /// *** now too, the scheduler still gets the value, and a save that sends
+    /// back what it read keeps the value rather than storing three stars.
+    #[test]
+    fn a_secret_parameter_reads_as_masked_and_survives_a_save_back() {
+        use duckle_duckdb_engine::plans;
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = super::plain_workspace(tmp.path());
+        std::fs::create_dir_all(ws.join("pipelines")).unwrap();
+        std::fs::write(
+            ws.join("pipelines").join("feed.json"),
+            r#"{"parameters":{"api_token":{"type":"secret"},"region":{"type":"string"}},"nodes":[],"edges":[]}"#,
+        )
+        .unwrap();
+        let bound = serde_json::json!({ "api_token": "tok-bound-123", "region": "eu" });
+        save_schedule_at(&ws, &serde_json::json!({ "id": "feed", "intervalMinutes": 60, "params": bound })).expect("saves");
+        let plan: plans::Plan = serde_json::from_value(serde_json::json!({
+            "id": "nightly",
+            "steps": [{ "pipelines": ["pipelines/feed.json"], "params": { "pipelines/feed.json": bound } }]
+        }))
+        .unwrap();
+        plans::update(&ws, |list| list.push(plan)).unwrap();
+
+        let viewer = crate::auth_store::AuthStore::open(&ws)
+            .unwrap()
+            .create_api_key("viewer", console_auth::Role::Viewer, None)
+            .unwrap();
+        let state = std::sync::Arc::new(State {
+            console: console_auth::Console::configure(&ws, "0.0.0.0", Some("s3cret")).unwrap(),
+            host: "0.0.0.0".into(),
+            ..std::sync::Arc::try_unwrap(local_state(&ws)).ok().unwrap()
+        });
+        let read = |path: &str| {
+            let reply = route_console(&request("GET", path, Some(&format!("Bearer {viewer}"))), &state);
+            assert_eq!(reply.code(), 200, "{path}");
+            String::from_utf8(reply.body).unwrap()
+        };
+        for path in ["/api/schedules", "/api/pipelines", "/api/plans"] {
+            let body = read(path);
+            assert!(!body.contains("tok-bound-123"), "{path} gave a viewer the secret: {body}");
+            assert!(body.contains(r#""api_token":"***""#) && body.contains(r#""region":"eu""#), "{path}: {body}");
+        }
+        let projection = load_schedules(&state).unwrap();
+        assert_eq!(projection["feed"]["params"]["api_token"], "tok-bound-123", "the scheduler lost the value");
+
+        save_schedule_at(&ws, &serde_json::json!({ "id": "feed", "intervalMinutes": 60, "params": { "api_token": "***", "region": "us" } }))
+            .expect("a save of what was read");
+        let projection = load_schedules(&state).unwrap();
+        assert_eq!(projection["feed"]["params"], serde_json::json!({ "api_token": "tok-bound-123", "region": "us" }));
+        let err = save_schedule_at(&ws, &serde_json::json!({ "id": "other", "intervalMinutes": 60, "params": { "api_token": "***" } }))
+            .expect_err("*** with no value behind it");
+        assert!(err.contains("api_token"), "{err}");
+
+        let body: serde_json::Value = serde_json::from_str(&read("/api/plans")).unwrap();
+        let mut as_read: plans::Plan = serde_json::from_value(body["plans"][0].clone()).unwrap();
+        plans::prepare_for_save(&ws, &mut as_read).expect("a plan saved as it was read");
+        assert_eq!(as_read.steps[0].params.as_ref().unwrap()["pipelines/feed.json"]["api_token"], "tok-bound-123");
     }
 
     /// #317: a scheduled plan gives each pipeline the values its step binds.
@@ -6711,18 +7018,19 @@ mod tests {
     }
 
     fn local_state_ticking(ws: &std::path::Path, tick: std::time::Duration) -> std::sync::Arc<State> {
-        local_state_with(ws, tick, std::path::PathBuf::from("duckdb"))
+        local_state_with(ws, tick, std::path::PathBuf::from("duckdb"), "127.0.0.1")
     }
 
     /// A local console that runs pipelines with a real DuckDB.
     fn local_state_using(ws: &std::path::Path, duckdb: std::path::PathBuf) -> std::sync::Arc<State> {
-        local_state_with(ws, std::time::Duration::from_secs(15), duckdb)
+        local_state_with(ws, std::time::Duration::from_secs(15), duckdb, "127.0.0.1")
     }
 
     fn local_state_with(
         ws: &std::path::Path,
         tick: std::time::Duration,
         duckdb: std::path::PathBuf,
+        host: &str,
     ) -> std::sync::Arc<State> {
         std::sync::Arc::new(State {
             workspace: ws.to_path_buf(),
@@ -6732,8 +7040,8 @@ mod tests {
             )),
             running: Mutex::new(std::collections::HashSet::new()),
             runs: Mutex::new(std::collections::HashMap::new()),
-            console: console_auth::Console::configure(ws, "127.0.0.1", None).unwrap(),
-            host: "127.0.0.1".into(),
+            console: console_auth::Console::configure(ws, host, None).unwrap(),
+            host: host.into(),
             tick_interval: tick,
             oidc: None,
             oidc_endpoints: Mutex::new(None),
@@ -6805,6 +7113,30 @@ mod tests {
             403,
             "a loopback GET with a loopback Host is the ordinary local case",
         );
+    }
+
+    /// GHSA-9mw9-6w26-9rhq: `--host [::1]` binds loopback, written the way a URL writes
+    /// it. The console counted it as loopback and gave every caller local
+    /// Admin; the rebinding guard did not, so it never checked the Host, and a
+    /// page served under an attacker's name read the console. A same-origin
+    /// GET from such a page carries no Origin, so the Host is all there is.
+    #[test]
+    fn a_bracketed_loopback_bind_still_refuses_a_rebound_get() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = local_state_with(
+            tmp.path(),
+            std::time::Duration::from_secs(15),
+            std::path::PathBuf::from("duckdb"),
+            "[::1]",
+        );
+        for path in ["/api/audit", "/api/admin/users", "/api/pipelines", "/api/runs"] {
+            let mut rebound_get = rebound("GET", path);
+            rebound_get.origin = None;
+            assert_eq!(route_console(&rebound_get, &state).code(), 403, "{path} answered a rebound GET on [::1]");
+        }
+        let mut own = request("GET", "/api/runs", None);
+        own.host = Some("[::1]:8080".into());
+        assert_ne!(route_console(&own, &state).code(), 403, "the console's own GET on [::1]");
     }
 
     /// And the health check, which orchestrators call without a credential and
@@ -7147,11 +7479,12 @@ mod tests {
         assert!(body["message"].as_str().unwrap_or("").contains("kafka"), "{body}");
     }
 
-    /// #413: Browse lists a source node's tables through the node's own connection,
-    /// which is what running the node does, so an operator may: unlike Test
-    /// connection, it dials nothing the pipeline does not already dial.
+    /// #413: Browse lists a source node's tables through the node's own
+    /// connection, which is what running the node does. An operator runs only
+    /// what is saved (GHSA-62j4), and Browse dials whatever the node says now,
+    /// so it is an administrator's, as running an edited node is.
     #[test]
-    fn an_operator_can_browse_a_source_nodes_tables() {
+    fn browsing_a_source_nodes_tables_is_an_administrators() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().canonicalize().unwrap();
         let operator = {
@@ -7167,10 +7500,14 @@ mod tests {
             console: console_auth::Console::configure(&ws, "0.0.0.0", Some("s3cret")).unwrap(),
             editor_runs: Default::default(),
         };
-        let mut req = request("POST", "/api/cmd/source_tables", Some(&format!("Bearer {operator}")));
-        // A source with no catalog, so the answer needs no server to exist.
-        req.body = serde_json::to_vec(&serde_json::json!({ "component": "src.csv", "props": { "path": "x.csv" } })).unwrap();
-        let reply = route_web(&req, &state);
+        let ask = |auth: &str| {
+            let mut req = request("POST", "/api/cmd/source_tables", Some(auth));
+            // A source with no catalog, so the answer needs no server to exist.
+            req.body = serde_json::to_vec(&serde_json::json!({ "component": "src.csv", "props": { "path": "x.csv" } })).unwrap();
+            route_web(&req, &state)
+        };
+        assert_eq!(ask(&format!("Bearer {operator}")).code(), 403, "an operator browsed");
+        let reply = ask("Bearer s3cret");
         assert_eq!(reply.code(), 200, "{}", String::from_utf8_lossy(&reply.body));
         let body: serde_json::Value = serde_json::from_slice(&reply.body).unwrap();
         assert_eq!(body["ok"], false, "{body}");
@@ -7753,6 +8090,10 @@ mod tests {
             ".duckle/keys",
             ".duckle/secrets/git.json",
             "pipelines/../.duckle/keys/secret.key",
+            ".duckle/console.db",
+            ".duckle/console.db-wal",
+            ".duckle/console.db-shm",
+            ".duckle/accounts.json",
         ] {
             assert!(
                 confine_to_workspace(&ws, path).is_err(),
@@ -7773,6 +8114,27 @@ mod tests {
             confine_to_workspace(&ws, &sibling).is_err(),
             "a sibling directory sharing the workspace name prefix was accepted"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinks_cannot_escape_workspace_or_reach_key_material() {
+        use std::os::unix::fs::symlink;
+        let outer = tempfile::tempdir().unwrap();
+        let ws = outer.path().join("ws");
+        std::fs::create_dir_all(ws.join(".duckle/keys")).unwrap();
+        let secret = outer.path().join("outside.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        let key = ws.join(".duckle/keys/secret.key");
+        std::fs::write(&key, "key").unwrap();
+        symlink(&secret, ws.join("escape.txt")).unwrap();
+        symlink(&key, ws.join("key-link.txt")).unwrap();
+        let dangling_target = outer.path().join("new-outside.txt");
+        symlink(&dangling_target, ws.join("dangling.txt")).unwrap();
+        let ws = ws.canonicalize().unwrap();
+        assert!(confine_to_workspace(&ws, "escape.txt").is_err());
+        assert!(confine_to_workspace(&ws, "key-link.txt").is_err());
+        assert!(confine_to_workspace(&ws, "dangling.txt").is_err());
     }
 
     /// `/api/run_stream` executes a pipeline supplied in the request body, and
@@ -10417,13 +10779,12 @@ mod swarm_gate_tests {
         }
     }
 
-    /// A replication swarm saves, starts and resets a replication task, and
-    /// saving or resetting one is an administrator's, as on
-    /// /api/replications/definition and /destroy. A pipeline swarm stays an
-    /// operator's. A kind this server does not know is held to the stricter
-    /// rule. The swarm acts for whoever started it, by this server's word.
+    /// A pipeline swarm's agents write pipeline files and run them, and a
+    /// replication swarm's save and reset a replication task: an author's acts,
+    /// so every swarm is an administrator's (GHSA-62j4), whatever its kind. The
+    /// swarm acts for whoever started it, by this server's word.
     #[test]
-    fn a_replication_swarm_needs_an_administrator_and_acts_for_them() {
+    fn every_swarm_needs_an_administrator_and_acts_for_them() {
         let tmp = tempfile::tempdir().unwrap();
         let ws = tmp.path().canonicalize().unwrap();
         let (operator, admin) = (key(&ws, Role::Operator), key(&ws, Role::Admin));
@@ -10443,12 +10804,8 @@ mod swarm_gate_tests {
         };
         let code = |r: Result<console_auth::Identity, Reply>| r.map(|_| 200).unwrap_or_else(|reply| reply.code());
 
-        for kind in [r#""#, r#","kind":"pipeline""#] {
+        for kind in [r#""#, r#","kind":"pipeline""#, r#","kind":"replication""#, r#","kind":7"#] {
             let body = format!(r#"{{"goal":"revenue per region"{kind}}}"#);
-            assert_eq!(code(swarm_gate(&swarm(&operator, &body), &state)), 200, "{body}");
-        }
-        for kind in [r#""replication""#, r#""Replication""#, "7"] {
-            let body = format!(r#"{{"goal":"keep orders in step","kind":{kind}}}"#);
             assert_eq!(code(swarm_gate(&swarm(&operator, &body), &state)), 403, "{body}");
             assert_eq!(code(swarm_gate(&swarm(&admin, &body), &state)), 200, "{body}");
         }
@@ -10459,5 +10816,463 @@ mod swarm_gate_tests {
         assert_eq!(sent["by"], json!(who.label));
         assert_eq!(sent["workspace"], json!(ws.to_string_lossy()));
         assert!(swarm_request(&state, &who, b"[1]").is_none());
+    }
+}
+
+/// GHSA-62j4: in the web editor an operator runs what is saved, as on the
+/// console. Everything that hands the server something new to run, to dial or
+/// to keep is an author's act, which on this server is an administrator's, as
+/// deploying a pipeline is on the console.
+#[cfg(test)]
+mod operator_runs_what_is_saved {
+    use super::{console_auth, handle_web, route_web, Request, WebState};
+    use console_auth::Role;
+    use serde_json::{json, Value};
+    use std::path::Path;
+
+    fn key(ws: &Path, role: Role) -> String {
+        let store = crate::auth_store::AuthStore::open(ws).unwrap();
+        format!("Bearer {}", store.create_api_key(role.as_str(), role, None).unwrap())
+    }
+
+    fn state(ws: &Path) -> WebState {
+        WebState {
+            workspace: ws.to_path_buf(),
+            duckdb: std::path::PathBuf::from("duckdb"),
+            dist: ws.to_path_buf(),
+            host: "127.0.0.1".into(),
+            run_lock: duckle_duckdb_engine::pools::Gates::new(duckle_duckdb_engine::pools::Pools::from_limits(
+                Default::default(),
+            )),
+            console: console_auth::Console::configure(ws, "127.0.0.1", Some("s3cret")).unwrap(),
+            editor_runs: Default::default(),
+        }
+    }
+
+    fn post(path: &str, auth: &str, body: &Value) -> Request {
+        Request {
+            method: "POST".into(),
+            path: path.into(),
+            query: Default::default(),
+            origin: None,
+            host: Some("127.0.0.1".into()),
+            authorization: Some(auth.to_string()),
+            cookie: None,
+            forwarded_proto: None,
+            body: serde_json::to_vec(body).unwrap(),
+        }
+    }
+
+    /// Where a test pipeline may write, spelled as the editor spells a path.
+    fn at(ws: &Path, rel: &str) -> String {
+        ws.join(rel).to_string_lossy().replace('\\', "/")
+    }
+
+    /// A saved pipeline that stops at planning, so running it needs no DuckDB:
+    /// its source is a component this build does not have.
+    fn save_orders(ws: &Path) -> Value {
+        let pipeline = json!({
+            "nodes": [
+                { "id": "s", "position": { "x": 0, "y": 0 },
+                  "data": { "label": "orders", "componentId": "src.not_a_component", "properties": {} } },
+                { "id": "k", "position": { "x": 240, "y": 0 },
+                  "data": { "label": "out", "componentId": "snk.csv", "properties": { "path": at(ws, "out.csv") } } }
+            ],
+            "edges": [{ "id": "e", "source": "s", "target": "k", "data": { "connectionType": "main" } }]
+        });
+        std::fs::create_dir_all(ws.join("pipelines")).unwrap();
+        std::fs::write(ws.join("pipelines/orders.json"), pipeline.to_string()).unwrap();
+        pipeline
+    }
+
+    fn run_of(pipeline: &Value, id: Value) -> Value {
+        json!({ "pipeline": pipeline, "pipelineId": id, "pipelineName": "orders" })
+    }
+
+    /// One streamed run through `handle_web`, which owns the socket, and all of
+    /// its answer.
+    fn streamed(state: &WebState, auth: &str, run: &Value) -> String {
+        let body = run.to_string();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let (stream, _) = listener.accept().unwrap();
+                let _ = handle_web(stream, state);
+            });
+            let mut conn = std::net::TcpStream::connect(addr).unwrap();
+            let head = format!(
+                "POST /api/run_stream HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: {auth}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            std::io::Write::write_all(&mut conn, head.as_bytes()).unwrap();
+            std::io::Write::write_all(&mut conn, body.as_bytes()).unwrap();
+            let mut text = String::new();
+            let _ = std::io::Read::read_to_string(&mut conn, &mut text);
+            text
+        })
+    }
+
+    /// Running the pipeline as it is saved is an operator's. Where its steps sit
+    /// on the canvas, the order the editor holds them in and the rows a preview
+    /// left on them change nothing. A step added, removed, swapped for another
+    /// component or switched off, a link moved, or a pipeline never saved, is a
+    /// run of steps the caller wrote, and so an administrator's.
+    #[test]
+    fn an_operator_runs_a_pipeline_as_it_is_saved_and_nothing_else() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        let state = state(&ws);
+        let (operator, admin) = (key(&ws, Role::Operator), key(&ws, Role::Admin));
+        let saved = save_orders(&ws);
+        let code = |auth: &str, body: &Value| route_web(&post("/api/cmd/run_pipeline", auth, body), &state).code();
+
+        let mut laid_out = saved.clone();
+        laid_out["nodes"][1]["position"] = json!({ "x": 600, "y": 90 });
+        laid_out["nodes"][0]["data"]["sampleRows"] = json!([{ "id": 1 }]);
+        laid_out["nodes"].as_array_mut().unwrap().reverse();
+        for (what, pipeline) in [("as saved", &saved), ("moved, reordered and previewed", &laid_out)] {
+            assert_eq!(code(&operator, &run_of(pipeline, json!("orders"))), 200, "{what}");
+        }
+
+        let mut shell = saved.clone();
+        shell["nodes"].as_array_mut().unwrap().push(json!({ "id": "x", "position": { "x": 0, "y": 0 },
+            "data": { "label": "x", "componentId": "code.shell", "properties": { "command": "echo probe" } } }));
+        let mut removed = saved.clone();
+        removed["nodes"].as_array_mut().unwrap().pop();
+        removed["edges"] = json!([]);
+        let mut swapped = saved.clone();
+        swapped["nodes"][1]["data"]["componentId"] = json!("snk.json");
+        let mut switched_off = saved.clone();
+        switched_off["nodes"][1]["data"]["disabled"] = json!(true);
+        let mut moved = saved.clone();
+        moved["edges"][0]["sourceHandle"] = json!("reject");
+        let edited = [
+            ("a step added", run_of(&shell, json!("orders"))),
+            ("a step removed", run_of(&removed, json!("orders"))),
+            ("a step swapped for another component", run_of(&swapped, json!("orders"))),
+            ("a step switched off", run_of(&switched_off, json!("orders"))),
+            ("a link moved", run_of(&moved, json!("orders"))),
+            ("no pipeline id", run_of(&saved, Value::Null)),
+            ("an id with no saved file", run_of(&saved, json!("nowhere"))),
+            ("an id that is a path", run_of(&saved, json!("../pipelines/orders"))),
+        ];
+        for (what, body) in &edited {
+            let reply = route_web(&post("/api/cmd/run_pipeline", &operator, body), &state);
+            let text = String::from_utf8_lossy(&reply.body);
+            assert_eq!(reply.code(), 403, "{what}: {text}");
+            assert!(text.contains("admin"), "{what}: {text}");
+            assert_eq!(code(&admin, body), 200, "{what}: an administrator authors");
+        }
+    }
+
+    /// The page's copy of a saved pipeline is never what runs for an operator.
+    /// The editor fills its placeholders in before it sends a run, so a step's
+    /// settings cannot be compared with the file's, and the saved file runs,
+    /// resolved here as a console run is. A sink pointed elsewhere on the page
+    /// still writes where the file says. An administrator's run is the page's.
+    #[test]
+    fn an_operators_run_is_the_saved_file_and_never_the_page() {
+        let Some(duckdb) = std::env::var("DUCKLE_DUCKDB_BIN").ok().filter(|b| Path::new(b).exists()) else {
+            eprintln!("skipping: set DUCKLE_DUCKDB_BIN");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = super::plain_workspace(tmp.path());
+        let state = WebState { duckdb: std::path::PathBuf::from(duckdb), ..state(&ws) };
+        let (operator, admin) = (key(&ws, Role::Operator), key(&ws, Role::Admin));
+        std::fs::write(ws.join("in.csv"), "id\n1\n").unwrap();
+        let saved = json!({
+            "nodes": [
+                { "id": "s", "position": { "x": 0, "y": 0 }, "data": { "label": "in", "componentId": "src.csv",
+                  "properties": { "path": at(&ws, "in.csv"), "hasHeader": true } } },
+                { "id": "k", "position": { "x": 240, "y": 0 }, "data": { "label": "out", "componentId": "snk.csv",
+                  "properties": { "path": at(&ws, "saved.csv"), "hasHeader": true } } }
+            ],
+            "edges": [{ "id": "e", "source": "s", "target": "k", "data": { "connectionType": "main" } }]
+        });
+        std::fs::create_dir_all(ws.join("pipelines")).unwrap();
+        std::fs::write(ws.join("pipelines/orders.json"), saved.to_string()).unwrap();
+        let mut sent = saved.clone();
+        sent["nodes"][1]["data"]["properties"]["path"] = json!(at(&ws, "sent.csv"));
+        let run = |auth: &str| {
+            let reply = route_web(&post("/api/cmd/run_pipeline", auth, &run_of(&sent, json!("orders"))), &state);
+            let text = String::from_utf8_lossy(&reply.body).into_owned();
+            assert_eq!(reply.code(), 200, "{text}");
+            assert!(text.contains(r#""status":"ok""#), "{text}");
+        };
+
+        run(&operator);
+        assert!(ws.join("saved.csv").exists(), "an operator's run did not run the saved file");
+        assert!(!ws.join("sent.csv").exists(), "an operator's run ran the page's copy");
+        std::fs::remove_file(ws.join("saved.csv")).unwrap();
+        let events = streamed(&state, &operator, &run_of(&sent, json!("orders")));
+        assert!(events.contains(r#""status":"ok""#), "{events}");
+        assert!(ws.join("saved.csv").exists(), "an operator's streamed run did not run the saved file");
+        assert!(!ws.join("sent.csv").exists(), "an operator's streamed run ran the page's copy");
+        run(&admin);
+        assert!(ws.join("sent.csv").exists(), "an administrator's run is the page's");
+    }
+
+    /// The streaming run is the run the editor's Run button makes, and it is
+    /// dispatched before `route_web`, so it is held to the same rule on its own
+    /// socket.
+    #[test]
+    fn the_streaming_run_holds_an_operator_to_the_saved_pipeline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        let state = state(&ws);
+        let operator = key(&ws, Role::Operator);
+        let saved = save_orders(&ws);
+        let mut edited = saved.clone();
+        edited["nodes"][1]["data"]["disabled"] = json!(true);
+        let status = |pipeline: &Value| {
+            let text = streamed(&state, &operator, &run_of(pipeline, json!("orders")));
+            text.lines().next().unwrap_or_default().to_string()
+        };
+        assert_eq!(status(&edited), "HTTP/1.1 403 Forbidden");
+        let line = status(&saved);
+        assert!(line.starts_with("HTTP/1.1 ") && !line.contains("403"), "{line}");
+    }
+
+    /// The audit log records what the gate decided. An operator's edited run is
+    /// refused at the gate, and logged as refused there; let through and then
+    /// turned away, the log would say the operator ran steps they wrote.
+    #[test]
+    fn an_operators_edited_run_is_logged_as_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        let state = state(&ws);
+        let operator = key(&ws, Role::Operator);
+        let saved = save_orders(&ws);
+        let mut edited = saved.clone();
+        edited["nodes"][1]["data"]["disabled"] = json!(true);
+        let logged = |target: &str| -> Vec<String> {
+            std::fs::read_to_string(crate::audit::audit_path(&ws))
+                .unwrap_or_default()
+                .lines()
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .filter(|entry| entry["target"] == target && entry["role"] == "operator")
+                .map(|entry| entry["outcome"].as_str().unwrap_or_default().to_string())
+                .collect()
+        };
+        let run = |pipeline: &Value| {
+            route_web(&post("/api/cmd/run_pipeline", &operator, &run_of(pipeline, json!("orders"))), &state).code()
+        };
+
+        assert_eq!(run(&edited), 403);
+        assert_eq!(logged("/api/cmd/run_pipeline"), ["denied"]);
+        assert_eq!(run(&saved), 200);
+        assert_eq!(logged("/api/cmd/run_pipeline"), ["denied", "allowed"]);
+
+        let streamed = streamed(&state, &operator, &run_of(&edited, json!("orders")));
+        assert!(streamed.starts_with("HTTP/1.1 403 Forbidden"), "{streamed}");
+        assert_eq!(logged("/api/run_stream"), ["denied"]);
+    }
+
+    /// The workspace's files are what runs: its pipelines, connections, tests and
+    /// settings, whose context file is read into every run (#424). An operator
+    /// reads them; changing any of them is an administrator's.
+    #[test]
+    fn an_operator_reads_the_workspace_and_changes_none_of_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        let state = state(&ws);
+        let (operator, admin) = (key(&ws, Role::Operator), key(&ws, Role::Admin));
+        save_orders(&ws);
+        let fs = |op: &str, auth: &str, body: Value| route_web(&post(&format!("/api/fs/{op}"), auth, &body), &state).code();
+
+        let settings = json!({ "path": ".duckle/settings.json", "content": "{\"contextFile\":\"x.env\"}" });
+        let pipeline = json!({ "path": "pipelines/new.json", "content": "{\"nodes\":[]}" });
+        assert_eq!(fs("write", &operator, settings.clone()), 403);
+        assert_eq!(fs("write", &operator, pipeline), 403);
+        assert_eq!(fs("mkdir", &operator, json!({ "path": "pipelines/sub" })), 403);
+        assert_eq!(fs("remove", &operator, json!({ "path": "pipelines/orders.json" })), 403);
+        assert!(!ws.join(".duckle/settings.json").exists() && !ws.join("pipelines/new.json").exists());
+        assert!(!ws.join("pipelines/sub").exists() && ws.join("pipelines/orders.json").exists());
+
+        for (op, body) in [
+            ("read", json!({ "path": "pipelines/orders.json" })),
+            ("exists", json!({ "path": "pipelines/orders.json" })),
+            ("readdir", json!({ "path": "pipelines" })),
+        ] {
+            assert_eq!(fs(op, &operator, body), 200, "{op}");
+        }
+        assert_eq!(fs("write", &admin, settings), 200);
+        assert!(ws.join(".duckle/settings.json").exists());
+    }
+
+    /// Commands that hand the server SQL to run, a source to dial or a schedule
+    /// to keep. Inspecting a source runs the query it is given, and Browse and a
+    /// live drift check dial whatever host the request names with secrets this
+    /// server resolves. Reading, compiling and a static report stay an operator's.
+    #[test]
+    fn an_operator_hands_the_server_nothing_to_run_dial_or_keep() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        let state = state(&ws);
+        let (operator, admin) = (key(&ws, Role::Operator), key(&ws, Role::Admin));
+        let pipeline = save_orders(&ws);
+        let schedule = json!({ "schedule": { "id": "nightly", "pipeline_id": "orders", "name": "nightly",
+                                             "kind": { "type": "interval", "seconds": 3600 } } });
+        let authoring = [
+            ("/api/cmd/schedule_upsert", schedule),
+            ("/api/cmd/schedule_delete", json!({ "id": "nightly" })),
+            ("/api/cmd/plans_save", json!({ "plan": { "id": "daily", "steps": [{ "pipelines": ["orders"] }] } })),
+            ("/api/cmd/plans_delete", json!({ "id": "daily" })),
+            ("/api/cmd/tests_save", json!({ "pipelineId": "orders", "suite": { "cases": [] } })),
+            ("/api/cmd/analyze_node_sql", json!({ "pipeline": pipeline, "nodeId": "k", "inputs": [] })),
+            ("/api/cmd/source_tables", json!({ "component": "src.csv", "props": { "path": "x.csv" } })),
+            ("/api/cmd/pipeline_trust_report", json!({ "pipeline": pipeline, "checkDrift": true })),
+            ("/api/inspect", json!({ "format": "csv", "options": { "path": "x.csv" } })),
+        ];
+        for (path, body) in &authoring {
+            let reply = route_web(&post(path, &operator, body), &state);
+            assert_eq!(reply.code(), 403, "{path}: {}", String::from_utf8_lossy(&reply.body));
+        }
+        assert!(!ws.join("tests").exists(), "a refused suite was written");
+        assert!(!ws.join("plans.json").exists(), "a refused plan was kept");
+        let listed = route_web(&post("/api/cmd/schedule_list", &operator, &json!({})), &state);
+        assert_eq!(String::from_utf8_lossy(&listed.body), "[]", "a refused schedule was kept");
+        for (path, body) in &authoring {
+            let reply = route_web(&post(path, &admin, body), &state);
+            assert_ne!(reply.code(), 403, "{path}: {}", String::from_utf8_lossy(&reply.body));
+        }
+
+        for (path, body) in [
+            ("/api/cmd/schedule_list", json!({})),
+            ("/api/cmd/plans_list", json!({})),
+            ("/api/cmd/tests_load", json!({ "pipelineId": "orders" })),
+            ("/api/cmd/pipeline_trust_report", json!({ "pipeline": pipeline, "checkDrift": false })),
+            ("/api/cmd/compile_pipeline", json!({ "pipeline": pipeline })),
+        ] {
+            let reply = route_web(&post(path, &operator, &body), &state);
+            assert_ne!(reply.code(), 403, "{path}: {}", String::from_utf8_lossy(&reply.body));
+        }
+    }
+
+    /// The editor's MCP endpoint takes pipeline code from whoever may land it,
+    /// which is what deploying needs on the console: an administrator.
+    #[test]
+    fn the_editors_agent_endpoint_takes_pipeline_code_from_an_administrator() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        let state = state(&ws);
+        let operator = key(&ws, Role::Operator);
+        let call = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "create_pipeline",
+            "arguments": { "name": "probe", "pipeline": { "nodes": [], "edges": [] } } } });
+        let reply = route_web(&post(crate::mcp_http::PATH, &operator, &call), &state);
+        assert_eq!(reply.code(), 200, "{}", String::from_utf8_lossy(&reply.body));
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        assert_eq!(body["result"]["isError"], json!(true), "{body}");
+        let text = body["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("needs the admin role"), "{body}");
+        assert!(!ws.join("pipelines/probe.json").exists());
+    }
+}
+
+/// Reachable off the machine with no token and no accounts, a server starts
+/// unclaimed, prints a setup code and says to open it and finish setup. The
+/// image starts the editor that way, on 0.0.0.0.
+#[cfg(test)]
+mod an_unclaimed_server {
+    use super::{console_auth, route_console, route_web, Request, State, WebState};
+    use serde_json::{json, Value};
+    use std::sync::Mutex;
+
+    fn request(method: &str, path: &str, auth: Option<&str>, body: &Value) -> Request {
+        Request {
+            method: method.into(),
+            path: path.into(),
+            query: Default::default(),
+            origin: None,
+            host: Some("127.0.0.1:8080".into()),
+            authorization: auth.map(String::from),
+            cookie: None,
+            forwarded_proto: None,
+            body: if body.is_null() { Vec::new() } else { body.to_string().into_bytes() },
+        }
+    }
+
+    fn gates() -> duckle_duckdb_engine::pools::Gates {
+        duckle_duckdb_engine::pools::Gates::new(duckle_duckdb_engine::pools::Pools::from_limits(
+            Default::default(),
+        ))
+    }
+
+    #[test]
+    fn the_editor_is_set_up_in_a_browser_with_the_code_it_printed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        let state = WebState {
+            workspace: ws.clone(),
+            duckdb: std::path::PathBuf::from("duckdb"),
+            dist: ws.clone(),
+            host: "0.0.0.0".into(),
+            run_lock: gates(),
+            console: console_auth::Console::configure(&ws, "0.0.0.0", None).unwrap(),
+            editor_runs: Default::default(),
+        };
+        assert_eq!(state.console.mode(), console_auth::Mode::Unclaimed);
+        let get = |path: &str| route_web(&request("GET", path, None, &Value::Null), &state);
+        let claim = |code: &str| {
+            let body = json!({ "label": "ops", "code": code });
+            route_web(&request("POST", "/api/setup/claim", None, &body), &state)
+        };
+
+        // Whoever opens the address is told what is wrong and where to go: a
+        // sign-in page here would ask for an account that does not exist.
+        let opened = get("/");
+        assert_eq!(opened.code(), 503, "{}", String::from_utf8_lossy(&opened.body));
+        assert!(String::from_utf8_lossy(&opened.body).contains("/setup"));
+        let page = get("/setup");
+        assert_eq!(page.code(), 200, "{}", String::from_utf8_lossy(&page.body));
+
+        // Reaching the port is not enough (GHSA-x7pg-4h32-8r25), and a wrong
+        // code leaves the window open for the operator.
+        assert_eq!(claim("not-the-code").code(), 409);
+        let reply = claim(&state.console.setup_code().unwrap());
+        assert_eq!(reply.code(), 200, "{}", String::from_utf8_lossy(&reply.body));
+        let body: Value = serde_json::from_slice(&reply.body).unwrap();
+        let key = format!("Bearer {}", body["token"].as_str().unwrap());
+
+        // The key it hands back opens the editor, and setup is over.
+        let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+        let mcp = route_web(&request("POST", crate::mcp_http::PATH, Some(&key), &ping), &state);
+        assert_eq!(mcp.code(), 200, "{}", String::from_utf8_lossy(&mcp.body));
+        assert_eq!(get("/").code(), 401, "now it asks to sign in");
+        assert_eq!(get("/setup").code(), 410);
+        assert_eq!(claim(&state.console.setup_code().unwrap()).code(), 409, "a second claim");
+    }
+
+    /// The console's setup, which the editor now shares.
+    #[test]
+    fn the_console_is_set_up_the_same_way() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().canonicalize().unwrap();
+        let state = std::sync::Arc::new(State {
+            workspace: ws.clone(),
+            duckdb: std::path::PathBuf::from("duckdb"),
+            run_lock: gates(),
+            running: Mutex::new(Default::default()),
+            runs: Mutex::new(Default::default()),
+            console: console_auth::Console::configure(&ws, "0.0.0.0", None).unwrap(),
+            host: "0.0.0.0".into(),
+            tick_interval: std::time::Duration::from_secs(15),
+            oidc: None,
+            oidc_endpoints: Mutex::new(None),
+            oidc_logins: Mutex::new(Default::default()),
+            unrecorded_deliveries: Mutex::new(Default::default()),
+            scheduler_heartbeat: std::sync::atomic::AtomicU64::new(crate::serve::unix_millis()),
+        });
+        let get = |path: &str| route_console(&request("GET", path, None, &Value::Null), &state);
+        assert_eq!(get("/").code(), 503);
+        assert_eq!(get("/setup").code(), 200);
+        let body = json!({ "label": "ops", "code": state.console.setup_code().unwrap() });
+        let reply = route_console(&request("POST", "/api/setup/claim", None, &body), &state);
+        assert_eq!(reply.code(), 200, "{}", String::from_utf8_lossy(&reply.body));
+        assert_eq!(get("/setup").code(), 410);
     }
 }

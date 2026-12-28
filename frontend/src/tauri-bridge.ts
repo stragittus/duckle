@@ -1,5 +1,6 @@
 import type { ComponentDef } from './workflow-ui/palette-data';
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { readSseStream } from './sse';
 import { isTauri } from './tauri-dialog';
 import { isWebBackend } from './web-fs';
 import { getWorkspacePath } from './workspace';
@@ -7,7 +8,6 @@ import type { Column } from './pipeline-types';
 import type { Edge, Node } from '@xyflow/react';
 import type { DuckleNodeData } from './pipeline-types';
 import type { PipelineRunFields } from './run-resolve';
-import type { CaseResult, TestSuite } from './test-cases';
 
 /**
  * #317: what a run carries besides its graph - the pipeline's own top-level
@@ -273,35 +273,16 @@ async function runViaSse(
             return fail(`run failed: HTTP ${res.status}${reason ? ` - ${reason}` : ''}`);
         }
         if (!res.body) return fail('run failed: HTTP ' + res.status);
-        const reader = res.body.getReader();
-        const decoder = new TextDecoder();
-        let buf = '';
         let result: RunResult | null = null;
-        for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buf += decoder.decode(value, { stream: true });
-            // SSE frames are separated by a blank line.
-            let sep: number;
-            while ((sep = buf.indexOf('\n\n')) >= 0) {
-                const frame = buf.slice(0, sep);
-                buf = buf.slice(sep + 2);
-                let isResult = false;
-                let data = '';
-                for (const line of frame.split('\n')) {
-                    if (line.startsWith('event:')) isResult = line.slice(6).trim() === 'result';
-                    else if (line.startsWith('data:')) data += line.slice(5).trim();
-                }
-                if (!data) continue;
-                try {
-                    const obj = JSON.parse(data);
-                    if (isResult) result = obj as RunResult;
-                    else onEvent?.(obj as PipelineEvent);
-                } catch {
-                    // ignore a malformed frame
-                }
+        await readSseStream(res.body, ({ event, data }) => {
+            try {
+                const obj = JSON.parse(data);
+                if (event === 'result') result = obj as RunResult;
+                else onEvent?.(obj as PipelineEvent);
+            } catch {
+                // ignore a malformed frame
             }
-        }
+        });
         return result ?? fail('run produced no result');
     } catch (err) {
         return fail(String(err));
@@ -465,63 +446,16 @@ export async function externalComponents(
     }
 }
 
-export async function workspaceCatalog(workspace: string): Promise<CatalogView> {
-    return await invoke<CatalogView>('workspace_catalog', { workspace });
-}
-
-export async function workspaceCatalogRebuild(workspace: string): Promise<CatalogView> {
-    return await invoke<CatalogView>('workspace_catalog_rebuild', { workspace });
-}
-
-export async function workspaceCatalogAnnotate(args: {
-    workspace: string;
-    pipelines: boolean;
-    name: string;
-    owner?: string | null;
-    contact?: string | null;
-    description?: string | null;
-    tags?: string[] | null;
-}): Promise<CatalogView> {
-    return await invoke<CatalogView>('workspace_catalog_annotate', args);
-}
-
-/// Reads the LIVE schema, which opens the source - so it is only ever called
-/// when somebody asks for it, never on render.
-export async function workspaceCatalogInspect(
-    workspace: string,
-    asset: string,
-): Promise<string[]> {
-    return await invoke<string[]>('workspace_catalog_inspect', { workspace, asset });
-}
+export {
+    workspaceCatalog,
+    workspaceCatalogRebuild,
+    workspaceCatalogAnnotate,
+    workspaceCatalogInspect,
+} from './bridge/catalog';
 
 // ---- Pipeline tests: tests/<id>.test.json, the file `duckle test` runs ---
 
-export type TestReport = {
-    results: CaseResult[];
-    /** The suite as it now stands on disk, when the run recorded expected rows. */
-    suite?: TestSuite | null;
-};
-
-export async function testsLoad(workspacePath: string, pipelineId: string): Promise<TestSuite | null> {
-    return await invoke<TestSuite | null>('tests_load', { workspacePath, pipelineId });
-}
-
-export async function testsSave(workspacePath: string, pipelineId: string, suite: TestSuite): Promise<void> {
-    await invoke('tests_save', { workspacePath, pipelineId, suite });
-}
-
-export async function testsRun(
-    workspacePath: string,
-    pipelineId: string,
-    options: { record?: boolean; caseName?: string },
-): Promise<TestReport> {
-    return await invoke<TestReport>('tests_run', {
-        workspacePath,
-        pipelineId,
-        record: options.record ?? false,
-        caseName: options.caseName ?? null,
-    });
-}
+export { testsLoad, testsSave, testsRun, type TestReport } from './bridge/tests';
 
 export async function runHistory(
     workspacePath: string,
@@ -1434,6 +1368,10 @@ export type ReplicationTargetStatus = {
     error?: string;
     failures: number;
     tables: ReplicationTableStatus[];
+    /** The site it is applied at, when that is not where the source is read. */
+    site?: string;
+    /** It keeps a row the source deletes, marked deleted. */
+    softDelete?: boolean;
 };
 
 export type ReplicationStatus = {
@@ -1479,7 +1417,10 @@ export type ReplicationCheck = {
     /** Null when the definition has errors, so the source was not reached. */
     source: {
         error?: string;
-        server?: { walLevel: string; versionNum: number; maxSlots: number; usedSlots: number; canReplicate: boolean };
+        /** The server as found: PostgreSQL's settings, MySQL's, or SQL Server's. */
+        server?: Record<string, unknown>;
+        /** The server in one line, for a person. */
+        summary?: string;
         tables?: [string, string[]][];
         slotExists?: boolean;
         lagBytes?: number;
@@ -1494,6 +1435,25 @@ export type ReplicationComparison = {
     sourceRows?: number | null;
     targetRows?: number | null;
     backlog: number;
+    matches: boolean;
+    note?: string;
+};
+
+/** What a verify found for one table on one target, row by row. */
+export type ReplicationVerification = {
+    target: string;
+    table: string;
+    sourceRows?: number | null;
+    targetRows?: number | null;
+    missing: number;
+    extra: number;
+    different: number;
+    /** Rows that differed only while a change to them was on its way. */
+    changing: number;
+    /** A few of the keys that differ, and how. */
+    sample: string[];
+    /** Seen twice with the task caught up in between. */
+    confirmed: boolean;
     matches: boolean;
     note?: string;
 };
@@ -1519,11 +1479,11 @@ export async function replicationSave(
     return await invoke('replication_save', { workspacePath, definition });
 }
 
-/** Start, stop, reload one table of, check, or compare a task. */
+/** Start, stop, reload one table of, check, compare, verify or repair a task. */
 export async function replicationControl(
     workspacePath: string,
     task: string,
-    action: 'start' | 'stop' | 'reload' | 'validate' | 'compare',
+    action: 'start' | 'stop' | 'reload' | 'validate' | 'compare' | 'verify' | 'repair',
     opts: { table?: string; target?: string } = {},
 ): Promise<Record<string, unknown>> {
     return await invoke('replication_control', {

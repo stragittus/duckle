@@ -21,17 +21,27 @@
 //! ```
 
 mod apply;
+mod bucket;
 pub mod cycle;
+mod mysql;
+mod oracle;
 mod pg;
+mod sql_util;
+mod sqlserver;
 pub mod state;
 pub mod status;
 pub mod store;
 pub mod task;
+mod verify;
 
 pub use cycle::{compare, remove, request_reload, request_stop, reset, Comparison, CycleReport, Replicator, Resolver};
+pub use mysql::ServerInfo as MysqlServerInfo;
+pub use oracle::ServerInfo as OracleServerInfo;
 pub use pg::{Counts, ServerInfo};
+pub use sqlserver::ServerInfo as SqlserverServerInfo;
 pub use status::{list, status, TableStatus, TargetStatus, TaskStatus};
 pub use task::{InitialLoad, Issue, Mode, Options, Severity, SourceSpec, TableName, TargetSpec, Task};
+pub use verify::{request_repair, verify, Verification};
 
 /// Whether a task can be started: its definition loads and has no errors.
 pub fn check(workspace: &std::path::Path, name: &str) -> Result<Vec<Issue>, String> {
@@ -65,8 +75,10 @@ pub fn save_edited(workspace: &std::path::Path, definition: &serde_json::Value, 
 }
 
 /// Check a task against its source without changing anything there: the
-/// server allows logical decoding, every table exists and can be published
-/// safely, and the slot (if there is one) is healthy. `task` must be resolved.
+/// server logs what replication reads (logical decoding, a MySQL binary log
+/// in ROW format, or SQL Server's change data capture), every table exists and
+/// can be replicated, and a PostgreSQL slot (if there is one) is healthy.
+/// `task` must be resolved.
 pub fn validate_live(engine: &crate::DuckdbEngine, task: &Task) -> Result<LiveCheck, String> {
     let mut check = validate_live_unscrubbed(engine, task).map_err(|e| task.scrub(&e))?;
     for line in check.problems.iter_mut().chain(check.warnings.iter_mut()) {
@@ -76,6 +88,15 @@ pub fn validate_live(engine: &crate::DuckdbEngine, task: &Task) -> Result<LiveCh
 }
 
 fn validate_live_unscrubbed(engine: &crate::DuckdbEngine, task: &Task) -> Result<LiveCheck, String> {
+    if task.mysql_source() {
+        return validate_live_mysql(engine, task);
+    }
+    if task.sqlserver_source() {
+        return validate_live_sqlserver(task);
+    }
+    if task.oracle_source() {
+        return validate_live_oracle(task);
+    }
     let owns = task.source.publication.as_deref().map(str::trim).unwrap_or("").is_empty();
     let source = pg::Source::new(engine, &task.source.properties, task.slot(), task.publication(), owns)?;
     let server = source.server()?;
@@ -117,10 +138,126 @@ fn validate_live_unscrubbed(engine: &crate::DuckdbEngine, task: &Task) -> Result
         _ => {}
     }
     Ok(LiveCheck {
-        server,
+        summary: format!(
+            "PostgreSQL {}, wal_level {}, slots {}/{}",
+            server.version_num, server.wal_level, server.used_slots, server.max_slots
+        ),
+        server: SourceServer::Postgres(server),
         tables: infos.iter().map(|i| (i.name.to_string(), i.key())).collect(),
         slot_exists: slot.is_some(),
         lag_bytes: slot.map(|s| s.lag_bytes).unwrap_or(0),
+        problems,
+        warnings,
+    })
+}
+
+fn validate_live_mysql(engine: &crate::DuckdbEngine, task: &Task) -> Result<LiveCheck, String> {
+    let source = mysql::Source::new(&task.source.properties, &task.name)?;
+    let server = source.server()?;
+    let mut problems = server.problems();
+    let warnings = server.warnings();
+    if let Err(e) = source.log_end() {
+        problems.push(format!(
+            "the binary log's position could not be read ({e}): the user needs REPLICATION CLIENT, and REPLICATION SLAVE to read the log"
+        ));
+    }
+    let names = task.tables();
+    let infos = source.tables(&names)?;
+    for n in &names {
+        if !infos.iter().any(|i| &i.name == n) {
+            problems.push(format!("{n} was not found at the source (or is not visible to this user)"));
+        }
+    }
+    let needs_key = task.targets.iter().any(|t| t.mode == Mode::Mirror);
+    for i in &infos {
+        problems.extend(mysql::table_problems(i, needs_key));
+    }
+    if infos.iter().any(|i| i.columns.iter().any(|c| c.data_type == "timestamp")) {
+        problems.extend(mysql::check_zone(engine, &server.time_zone).err());
+    }
+    Ok(LiveCheck {
+        summary: format!(
+            "MySQL {}, binlog_format {}, binlog_row_image {}, binlog_row_metadata {}",
+            server.version, server.binlog_format, server.binlog_row_image, server.binlog_row_metadata
+        ),
+        server: SourceServer::Mysql(server),
+        tables: infos.iter().map(|i| (i.name.to_string(), i.key())).collect(),
+        slot_exists: false,
+        lag_bytes: 0,
+        problems,
+        warnings,
+    })
+}
+
+fn validate_live_sqlserver(task: &Task) -> Result<LiveCheck, String> {
+    let source = sqlserver::Source::new(&task.source.properties)?;
+    let server = source.server()?;
+    let mut problems = server.problems();
+    let mut warnings = server.warnings();
+    let names = task.tables();
+    let infos = source.tables(&names)?;
+    for n in &names {
+        if !infos.iter().any(|i| &i.name == n) {
+            problems.push(format!("{n} was not found at the source (or is not visible to this user)"));
+        }
+    }
+    // With capture off for the database, that is the one thing to fix first.
+    if server.cdc_enabled {
+        let needs_key = task.targets.iter().any(|t| t.mode == Mode::Mirror);
+        for i in &infos {
+            problems.extend(sqlserver::table_problems(i, needs_key));
+            warnings.extend(sqlserver::table_warnings(i));
+        }
+    }
+    Ok(LiveCheck {
+        summary: format!(
+            "SQL Server {}, change data capture {} for database {}{}",
+            server.version,
+            if server.cdc_enabled { "on" } else { "off" },
+            server.database,
+            match server.agent_running {
+                Some(true) => ", SQL Server Agent running",
+                Some(false) => ", SQL Server Agent stopped",
+                None => "",
+            }
+        ),
+        server: SourceServer::Sqlserver(server),
+        tables: infos.iter().map(|i| (i.name.to_string(), i.key())).collect(),
+        slot_exists: false,
+        lag_bytes: 0,
+        problems,
+        warnings,
+    })
+}
+
+fn validate_live_oracle(task: &Task) -> Result<LiveCheck, String> {
+    let source = oracle::Source::new(&task.source.properties, &task.name)?;
+    let server = source.server()?;
+    let mut problems = server.problems();
+    let mut warnings = server.warnings();
+    let names = task.tables();
+    let infos = source.tables(&names)?;
+    for n in &names {
+        if !infos.iter().any(|i| &i.name == n) {
+            problems.push(oracle::not_found(n));
+        }
+    }
+    let needs_key = task.targets.iter().any(|t| t.mode == Mode::Mirror);
+    for i in &infos {
+        problems.extend(oracle::table_problems(i, needs_key));
+        warnings.extend(oracle::table_warnings(i, server.force_logging));
+    }
+    Ok(LiveCheck {
+        summary: format!(
+            "Oracle {}, {}{}",
+            server.version,
+            server.container,
+            if server.log_mode.is_empty() { String::new() } else { format!(" in {} mode", server.log_mode) }
+        ),
+        server: SourceServer::Oracle(server),
+        tables: infos.iter().map(|i| (i.name.to_string(), i.key())).collect(),
+        slot_exists: false,
+        lag_bytes: 0,
         problems,
         warnings,
     })
@@ -252,11 +389,23 @@ fn spawn_detached(cmd: &mut std::process::Command) -> std::io::Result<std::proce
     cmd.spawn()
 }
 
+/// The source server as `validate_live` found it.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(untagged)]
+pub enum SourceServer {
+    Postgres(ServerInfo),
+    Mysql(MysqlServerInfo),
+    Sqlserver(SqlserverServerInfo),
+    Oracle(OracleServerInfo),
+}
+
 /// What `validate_live` found.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveCheck {
-    pub server: ServerInfo,
+    pub server: SourceServer,
+    /// The server in one line, for a person.
+    pub summary: String,
     /// Each table found, with the columns rows are matched on.
     pub tables: Vec<(String, Vec<String>)>,
     pub slot_exists: bool,

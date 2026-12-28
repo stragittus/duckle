@@ -20,22 +20,26 @@ pub struct Task {
     pub targets: Vec<TargetSpec>,
     #[serde(default)]
     pub options: Options,
+    /// A store every site can reach, for targets applied at another site.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<StoreSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct SourceSpec {
     /// The Duckle source component whose connection properties `properties`
-    /// holds. `src.postgres` is the one with a change reader today.
+    /// holds: one of [`SOURCES`].
     pub component_id: String,
     /// The same keys the component takes in a pipeline: `connectionRef` for a
     /// saved connection, or host, port and the rest, with `${ENV:...}` for
     /// anything secret.
     #[serde(default)]
     pub properties: Map<String, JsonValue>,
-    /// `schema.table`, one per table. A bare name is in `public`.
+    /// `schema.table`, one per table: a bare name is in `public`. A MySQL
+    /// table is `database.table`.
     pub tables: Vec<String>,
-    /// The replication slot. Defaults to `duckle_<task name>`.
+    /// The replication slot (PostgreSQL). Defaults to `duckle_<task name>`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slot_name: Option<String>,
     /// The publication. Defaults to the slot's name.
@@ -60,6 +64,70 @@ pub struct TargetSpec {
     pub mode: Mode,
     #[serde(default)]
     pub initial_load: InitialLoad,
+    /// Where this target is applied: by a runner whose
+    /// DUCKLE_REPLICATION_SITE names this site, from the batches in the
+    /// task's store. None: where the source is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    /// A mirror target that keeps a row the source deletes: marked deleted,
+    /// with when the delete was committed, instead of removed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub soft_delete: bool,
+}
+
+/// Where a task's batches are kept for its other sites: an object store, or
+/// a folder every site can reach.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreSpec {
+    /// `s3://bucket/prefix`, `gs://bucket/prefix`, `az://container/prefix`,
+    /// or a folder.
+    pub url: String,
+    /// What the store's client takes, under its own names (`aws_region`,
+    /// `aws_access_key_id`, `google_service_account_key`,
+    /// `azure_storage_account_name` and the rest), with `${ENV:...}` for
+    /// anything secret. One not given is read from the environment, as the
+    /// cloud's own tools read it.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub storage_options: Map<String, JsonValue>,
+}
+
+impl StoreSpec {
+    /// The options as the client takes them: each one text.
+    pub(crate) fn options(&self) -> Result<Vec<(String, String)>, String> {
+        self.storage_options
+            .iter()
+            .map(|(k, v)| match v {
+                JsonValue::String(s) => Ok((k.clone(), s.clone())),
+                JsonValue::Bool(_) | JsonValue::Number(_) => Ok((k.clone(), v.to_string())),
+                _ => Err(format!("store.storageOptions.{k} must be text")),
+            })
+            .collect()
+    }
+}
+
+/// What is wrong with a store's URL, found without reaching the store.
+fn store_problem(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Some("give the store: s3://bucket/prefix, gs://bucket/prefix, az://container/prefix or a folder".into());
+    }
+    if url.contains("${") {
+        return None;
+    }
+    if !url.contains("://") {
+        let whole = Path::new(url).is_absolute();
+        return (!whole).then(|| format!("'{url}' is not a whole path: give the folder from its root, as every site reaches it"));
+    }
+    use object_store::ObjectStoreScheme as S;
+    match url::Url::parse(url) {
+        Err(e) => Some(format!("'{url}' is not a URL: {e}")),
+        Ok(u) if u.scheme() == "file" => None,
+        Ok(u) => match S::parse(&u) {
+            Ok((S::AmazonS3 | S::GoogleCloudStorage | S::MicrosoftAzure, _)) => None,
+            _ => Some(format!("'{url}' is not a store replication can use: give s3://, gs://, az:// or a folder")),
+        },
+    }
 }
 
 /// What a target holds.
@@ -150,7 +218,32 @@ pub(crate) const TARGETS: &[TargetKind] = &[
 ];
 
 /// The sources with a change reader.
-pub const SOURCES: &[&str] = &["src.postgres"];
+/// The targets that can keep a deleted row, marked: those whose sink sets
+/// columns of a row by its key, and that can be read back to mark every row a
+/// truncate or a reload leaves behind.
+pub(crate) const SOFT_DELETE_TARGETS: &[&str] = &["snk.postgres", "snk.mysql", "snk.sqlserver", "snk.duckdb", "snk.sqlite"];
+
+/// Whether a target can be read back, so a truncate reaches it row by row:
+/// every row it holds found by its key and removed through its own sink. The
+/// targets that can keep deleted rows, for the same reason.
+pub(crate) fn reads_back(component: &str) -> bool {
+    SOFT_DELETE_TARGETS.contains(&component)
+}
+
+/// Whether a target's sink replaces the table when it writes a copy in
+/// "overwrite" mode: drops it and makes it again from the rows, which leaves
+/// a copy of no rows empty. The others add the rows to a table already there.
+pub(crate) fn replaces(target: &TargetSpec) -> bool {
+    match target.component_id.as_str() {
+        "snk.postgres" | "snk.mysql" | "snk.duckdb" | "snk.sqlite" => true,
+        // Through the mssql extension, as by default; with bulk off, the
+        // driver it writes with instead adds the rows.
+        "snk.sqlserver" => target.properties.get("bulk").and_then(JsonValue::as_bool).unwrap_or(true),
+        _ => false,
+    }
+}
+
+pub const SOURCES: &[&str] = &["src.postgres", "src.mysql", "src.sqlserver", "src.oracle"];
 
 pub(crate) fn target_kind(component: &str) -> Option<&'static TargetKind> {
     TARGETS.iter().find(|k| k.component == component)
@@ -192,6 +285,29 @@ impl std::fmt::Display for TableName {
 }
 
 impl Task {
+    /// Whether the source is MySQL, read from its binary log; otherwise it
+    /// is PostgreSQL, read through a slot.
+    pub(crate) fn mysql_source(&self) -> bool {
+        self.source.component_id == "src.mysql"
+    }
+
+    /// Whether the source is SQL Server, read from the change tables its
+    /// change data capture fills.
+    pub(crate) fn sqlserver_source(&self) -> bool {
+        self.source.component_id == "src.sqlserver"
+    }
+
+    /// Whether the source is Oracle, read from its redo with LogMiner.
+    pub(crate) fn oracle_source(&self) -> bool {
+        self.source.component_id == "src.oracle"
+    }
+
+    /// Whether the source is PostgreSQL: the one read through a slot and a
+    /// publication made at the source, which reset and remove drop.
+    pub(crate) fn postgres_source(&self) -> bool {
+        !self.mysql_source() && !self.sqlserver_source() && !self.oracle_source()
+    }
+
     pub fn tables(&self) -> Vec<TableName> {
         self.source.tables.iter().filter_map(|t| TableName::parse(t)).collect()
     }
@@ -291,6 +407,18 @@ pub fn validate(task: &Task) -> Vec<Issue> {
     for (i, t) in task.source.tables.iter().enumerate() {
         match TableName::parse(t) {
             None => err(&format!("source.tables[{i}]"), format!("'{t}' is not schema.table")),
+            // A bare name would be taken as public.t, which MySQL has no idea of.
+            Some(_) if task.mysql_source() && !t.contains('.') => {
+                err(&format!("source.tables[{i}]"), format!("'{}' needs its database: write it as database.table", t.trim()))
+            }
+            Some(_) if task.sqlserver_source() && !t.contains('.') => err(
+                &format!("source.tables[{i}]"),
+                format!("'{0}' needs its schema: write it as schema.table, such as dbo.{0}", t.trim()),
+            ),
+            Some(_) if task.oracle_source() && !t.contains('.') => err(
+                &format!("source.tables[{i}]"),
+                format!("'{}' needs its schema (the user that owns it): write it as schema.table, such as HR.{}", t.trim(), t.trim().to_uppercase()),
+            ),
             Some(name) => {
                 if !seen.insert(name.clone()) {
                     err(&format!("source.tables[{i}]"), format!("{name} is listed twice"));
@@ -299,14 +427,31 @@ pub fn validate(task: &Task) -> Vec<Issue> {
         }
     }
     let slot = task.slot();
-    if !valid_pg_name(&slot) {
+    if !task.postgres_source() {
+        let read = if task.mysql_source() {
+            "a MySQL source is read from its binary log"
+        } else if task.oracle_source() {
+            "an Oracle source is read from its redo, with LogMiner"
+        } else {
+            "a SQL Server source is read from its change data capture tables"
+        };
+        for (field, set) in [("slotName", &task.source.slot_name), ("publication", &task.source.publication)] {
+            if set.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+                warnings.push(Issue {
+                    severity: Severity::Warning,
+                    field: format!("source.{field}"),
+                    message: format!("{read}, with no slot or publication; this is not used"),
+                });
+            }
+        }
+    } else if !valid_pg_name(&slot) {
         err(
             "source.slotName",
             format!("slot '{slot}' must be 1-63 lowercase letters, digits or underscores, which is what PostgreSQL accepts"),
         );
     }
     let publication = task.publication();
-    if !valid_pg_name(&publication) {
+    if task.postgres_source() && !valid_pg_name(&publication) {
         err(
             "source.publication",
             format!("publication '{publication}' must be 1-63 lowercase letters, digits or underscores"),
@@ -359,6 +504,31 @@ pub fn validate(task: &Task) -> Vec<Issue> {
                 }
             }
         }
+        if let Some(site) = &target.site {
+            if !valid_name(site, 32) {
+                err(&at("site"), format!("'{site}' is not a usable site name: 1-32 lowercase letters, digits, '-' or '_'"));
+            } else if task.store.is_none() {
+                err(
+                    &at("site"),
+                    format!("a target applied at site {site} takes its batches from a store every site reaches: set store.url"),
+                );
+            }
+        }
+        if target.soft_delete && target.mode == Mode::History {
+            err(
+                &at("softDelete"),
+                "a history target keeps every change already, each delete among them; keeping deleted rows is for a mirror".into(),
+            );
+        } else if target.soft_delete && !SOFT_DELETE_TARGETS.contains(&target.component_id.as_str()) {
+            err(
+                &at("softDelete"),
+                format!(
+                    "keeping deleted rows is not available on {} yet; it is on {}",
+                    target.component_id,
+                    SOFT_DELETE_TARGETS.join(", ")
+                ),
+            );
+        }
         if target.mode == Mode::History && target.initial_load == InitialLoad::Truncate {
             err(
                 &at("initialLoad"),
@@ -368,6 +538,15 @@ pub fn validate(task: &Task) -> Vec<Issue> {
         secret_warnings(&target.properties, &at("properties"), &mut out_warn(&mut warnings));
     }
     secret_warnings(&task.source.properties, "source.properties", &mut out_warn(&mut warnings));
+    if let Some(store) = &task.store {
+        if let Some(problem) = store_problem(&store.url) {
+            err("store.url", problem);
+        }
+        if let Err(e) = store.options() {
+            err("store.storageOptions", e);
+        }
+        secret_warnings(&store.storage_options, "store.storageOptions", &mut out_warn(&mut warnings));
+    }
     if task.options.max_batch_changes == 0 {
         err("options.maxBatchChanges", "must be at least 1".into());
     }
@@ -403,6 +582,7 @@ impl Task {
     pub fn scrub(&self, text: &str) -> String {
         let mut secrets: Vec<String> = std::iter::once(&self.source.properties)
             .chain(self.targets.iter().map(|t| &t.properties))
+            .chain(self.store.iter().map(|s| &s.storage_options))
             .flat_map(|props| props.iter())
             .filter(|(key, _)| crate::util::is_secret_prop_key(key))
             .filter_map(|(_, value)| value.as_str())
@@ -440,6 +620,9 @@ pub fn masked(task: &Task) -> Task {
     for target in &mut t.targets {
         mask(&mut target.properties);
     }
+    if let Some(store) = &mut t.store {
+        mask(&mut store.storage_options);
+    }
     t
 }
 
@@ -462,6 +645,10 @@ pub fn unmask(edited: &mut Task, saved: Option<&Task>) -> Result<(), String> {
     for t in &mut edited.targets {
         let from = saved.and_then(|s| s.target(&t.name)).map(|x| &x.properties);
         fill(&mut t.properties, from, &format!("targets.{}.properties", t.name))?;
+    }
+    if let Some(store) = &mut edited.store {
+        let from = saved.and_then(|s| s.store.as_ref()).map(|s| &s.storage_options);
+        fill(&mut store.storage_options, from, "store.storageOptions")?;
     }
     Ok(())
 }
@@ -568,6 +755,26 @@ mod tests {
         );
     }
 
+    /// Keeping deleted rows is a mirror's choice, on a sink that can mark a
+    /// row by its key; it is refused where it would do nothing.
+    #[test]
+    fn soft_delete_is_refused_on_a_history_target_and_a_sink_that_cannot_mark() {
+        let mut t = task();
+        t.targets[0].soft_delete = true;
+        assert!(errors(&validate(&t)).is_empty(), "{:?}", validate(&t));
+        assert_eq!(serde_json::to_value(&t).unwrap()["targets"][0]["softDelete"], json!(true));
+        assert!(serde_json::to_value(task()).unwrap()["targets"][0].get("softDelete").is_none());
+
+        t.targets[0].mode = Mode::History;
+        let issues = validate(&t);
+        assert!(issues.iter().any(|i| i.field == "targets[0].softDelete" && i.message.contains("history")), "{issues:?}");
+
+        t.targets[0].mode = Mode::Mirror;
+        t.targets[0].component_id = "snk.snowflake".into();
+        let issues = validate(&t);
+        assert!(issues.iter().any(|i| i.field == "targets[0].softDelete" && i.message.contains("snk.snowflake")), "{issues:?}");
+    }
+
     #[test]
     fn a_sink_that_cannot_delete_is_refused_as_a_target() {
         let mut t = task();
@@ -587,6 +794,27 @@ mod tests {
         let fields: Vec<String> = errors(&validate(&t)).iter().map(|i| i.field.clone()).collect();
         assert!(fields.contains(&"source.tables[2]".to_string()), "{fields:?}");
         assert!(fields.contains(&"name".to_string()), "{fields:?}");
+    }
+
+    /// A bare name means public.t to PostgreSQL alone: a MySQL table needs its
+    /// database and a SQL Server table its schema, or the task would look for
+    /// a table that is not there. Neither source has a slot to name.
+    #[test]
+    fn a_table_outside_postgresql_names_where_it_lives() {
+        for (source, said) in [
+            ("src.mysql", "'customers' needs its database"),
+            ("src.sqlserver", "'customers' needs its schema: write it as schema.table, such as dbo.customers"),
+            ("src.oracle", "'customers' needs its schema (the user that owns it): write it as schema.table, such as HR.CUSTOMERS"),
+        ] {
+            let mut t = task();
+            t.source.component_id = source.into();
+            t.source.slot_name = Some("mine".into());
+            let issues = validate(&t);
+            let bare = errors(&issues).iter().find(|i| i.field == "source.tables[1]").map(|i| i.message.clone());
+            assert!(bare.is_some_and(|m| m.contains(said)), "{source}: {issues:?}");
+            assert!(!errors(&issues).iter().any(|i| i.field == "source.tables[0]"), "{source}: {issues:?}");
+            assert!(issues.iter().any(|i| i.field == "source.slotName" && i.severity == Severity::Warning), "{source}: {issues:?}");
+        }
     }
 
     /// A sink without schemas would put sales.orders and archive.orders into
@@ -684,5 +912,64 @@ mod tests {
         let err = save(dir.path(), &t).expect_err("no targets");
         assert!(err.contains("targets"), "{err}");
         assert!(!definition_path(dir.path(), "orders-eu").exists());
+    }
+
+    fn fields(issues: &[Issue]) -> Vec<&str> {
+        errors(issues).iter().map(|i| i.field.as_str()).collect()
+    }
+
+    /// A target at another site takes its batches from a store, which must be
+    /// one replication can reach from every site.
+    #[test]
+    fn a_target_at_another_site_needs_a_store_every_site_reaches() {
+        let mut t = task();
+        t.targets[0].site = Some("eu".into());
+        assert_eq!(fields(&validate(&t)), vec!["targets[0].site"], "no store");
+
+        let store = |url: &str| Some(StoreSpec { url: url.into(), storage_options: Map::new() });
+        let folder = std::env::temp_dir().join("duckle-store").to_string_lossy().into_owned();
+        for good in ["s3://bucket/duckle", "gs://bucket", "az://container/prefix", folder.as_str(), "${ENV:STORE_URL}"] {
+            t.store = store(good);
+            assert!(errors(&validate(&t)).is_empty(), "{good}: {:?}", validate(&t));
+        }
+        for bad in ["", "shared/store", "ftp://host/store", "http://"] {
+            t.store = store(bad);
+            assert_eq!(fields(&validate(&t)), vec!["store.url"], "{bad:?}");
+        }
+
+        t.store = store("s3://bucket/duckle");
+        t.targets[0].site = Some("EU West".into());
+        assert_eq!(fields(&validate(&t)), vec!["targets[0].site"], "not a usable name");
+    }
+
+    /// The store's options are its client's own, as text; a literal secret
+    /// among them is warned of, hidden when shown, kept through an edit and
+    /// scrubbed from errors, as the source's and targets' are.
+    #[test]
+    fn a_store_secret_is_treated_as_every_other_secret() {
+        let mut saved = task();
+        let mut opts = Map::new();
+        opts.insert("aws_region".into(), json!("eu-west-1"));
+        opts.insert("aws_secret_access_key".into(), json!("store-Secret-5"));
+        saved.store = Some(StoreSpec { url: "s3://bucket/duckle".into(), storage_options: opts });
+        let issues = validate(&saved);
+        assert!(errors(&issues).is_empty(), "{issues:?}");
+        let warned: Vec<&str> = issues.iter().map(|i| i.field.as_str()).collect();
+        assert_eq!(warned, vec!["store.storageOptions.aws_secret_access_key"]);
+
+        let shown = masked(&saved);
+        let shown_opts = &shown.store.as_ref().unwrap().storage_options;
+        assert_eq!(shown_opts["aws_secret_access_key"], json!(MASK));
+        assert_eq!(shown_opts["aws_region"], json!("eu-west-1"));
+        let mut edited = shown.clone();
+        unmask(&mut edited, Some(&saved)).unwrap();
+        assert_eq!(edited.store.unwrap().storage_options["aws_secret_access_key"], json!("store-Secret-5"));
+        let err = unmask(&mut shown.clone(), None).unwrap_err();
+        assert!(err.contains("store.storageOptions.aws_secret_access_key"), "{err}");
+
+        assert!(!saved.scrub("the store refused store-Secret-5").contains("store-Secret-5"));
+
+        saved.store.as_mut().unwrap().storage_options.insert("aws_region".into(), json!(["eu-west-1"]));
+        assert_eq!(fields(&validate(&saved)), vec!["store.storageOptions"], "a list is not text");
     }
 }

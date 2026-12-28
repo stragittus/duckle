@@ -11,6 +11,7 @@ import {
     type ReplicationComparison,
     type ReplicationIssue,
     type ReplicationStatus,
+    type ReplicationVerification,
     type ReplicationView,
 } from '../tauri-bridge';
 
@@ -49,6 +50,7 @@ const NEW_TASK = {
 type Outcome =
     | { kind: 'check'; data: ReplicationCheck }
     | { kind: 'compare'; data: ReplicationComparison[] }
+    | { kind: 'verify'; data: ReplicationVerification[] }
     | { kind: 'note'; text: string }
     | { kind: 'error'; text: string };
 
@@ -186,6 +188,25 @@ export default function ReplicationModal({ workspacePath, draft, focus, onClose 
             const r = (await replicationControl(ws, task, 'compare')) as { comparison?: ReplicationComparison[] };
             return { kind: 'compare', data: r.comparison ?? [] };
         });
+    const verify = (task: string) =>
+        act(task, 'verify', async () => {
+            const r = (await replicationControl(ws, task, 'verify')) as { verification?: ReplicationVerification[] };
+            return { kind: 'verify', data: r.verification ?? [] };
+        });
+    const repair = (task: string, table: string, target: string) => {
+        // Twice, as it deletes the rows the source no longer has.
+        if (armed !== `${task}:repair:${target}:${table}`) {
+            setArmed(`${task}:repair:${target}:${table}`);
+            return;
+        }
+        void act(task, `repair:${target}:${table}`, async () => {
+            await replicationControl(ws, task, 'repair', { table, target });
+            return {
+                kind: 'note',
+                text: `The rows that differ in ${table} on ${target} will be put right on the next pass. Verify again to see them match.`,
+            };
+        });
+    };
     const reload = (task: string, table: string, target: string) =>
         act(task, `reload:${target}:${table}`, async () => {
             await replicationControl(ws, task, 'reload', { table, target });
@@ -284,9 +305,12 @@ export default function ReplicationModal({ workspacePath, draft, focus, onClose 
                         <>
                             <div className="repl-edit-title">{editing.title}</div>
                             <p className="plans-intro">
-                                Put credentials in a saved connection (<code>connectionRef</code>) or{' '}
-                                <code>{'${ENV:NAME}'}</code>. A secret shown as <code>***</code> keeps its saved
-                                value. A running task picks the change up between batches.
+                                The source is <code>src.postgres</code>, <code>src.sqlserver</code> or <code>src.oracle</code> (tables as{' '}
+                                <code>schema.table</code>), or <code>src.mysql</code> (tables as{' '}
+                                <code>database.table</code>). Put credentials in a
+                                saved connection (<code>connectionRef</code>) or <code>{'${ENV:NAME}'}</code>. A secret
+                                shown as <code>***</code> keeps its saved value. A running task picks the change up
+                                between batches.
                             </p>
                             <textarea
                                 className="repl-json"
@@ -339,8 +363,8 @@ export default function ReplicationModal({ workspacePath, draft, focus, onClose 
                                 <div className="schedule-empty">
                                     <b>No replication tasks yet.</b>
                                     <div>
-                                        A task names a PostgreSQL source, its tables, and the databases to keep in
-                                        step with them.
+                                        A task names a PostgreSQL, MySQL, SQL Server or Oracle source, its tables, and the
+                                        databases to keep in step with them.
                                     </div>
                                 </div>
                             ) : (
@@ -360,6 +384,8 @@ export default function ReplicationModal({ workspacePath, draft, focus, onClose 
                                             onStop={() => void stop(s.name)}
                                             onCheck={() => void check(s.name)}
                                             onCompare={() => void compare(s.name)}
+                                            onVerify={() => void verify(s.name)}
+                                            onRepair={(table, target) => repair(s.name, table, target)}
                                             onEdit={() => void edit(s.name)}
                                             onReload={(table, target) => void reload(s.name, table, target)}
                                             onDestroy={action => destroy(s.name, action)}
@@ -401,6 +427,8 @@ function TaskCard(p: {
     onStop: () => void;
     onCheck: () => void;
     onCompare: () => void;
+    onVerify: () => void;
+    onRepair: (table: string, target: string) => void;
     onEdit: () => void;
     onReload: (table: string, target: string) => void;
     onDestroy: (action: 'reset' | 'remove') => void;
@@ -423,7 +451,11 @@ function TaskCard(p: {
                         {s.description ? `${s.description} · ` : ''}
                         {s.tables.length} table{s.tables.length === 1 ? '' : 's'} from {s.source || 'a source'}
                         {s.lastCommitTs ? ` · last change committed ${ago(s.lastCommitTs)}` : ''}
-                        {s.lagBytes ? ` · source keeps ${megabytes(s.lagBytes)} of log for it` : ''}
+                        {s.lagBytes
+                            ? s.slot
+                                ? ` · source keeps ${megabytes(s.lagBytes)} of log for it`
+                                : ` · ${megabytes(s.lagBytes)} of log not read yet`
+                            : ''}
                     </div>
                 </div>
                 <div className="plans-card-actions">
@@ -447,6 +479,15 @@ function TaskCard(p: {
                     <button type="button" className="btn btn-small" onClick={p.onCompare} disabled={anyBusy}>
                         {mine('compare') ? 'Counting…' : 'Compare'}
                     </button>
+                    <button
+                        type="button"
+                        className="btn btn-small"
+                        onClick={p.onVerify}
+                        disabled={anyBusy}
+                        title="Compare every row by its key"
+                    >
+                        {mine('verify') ? 'Verifying…' : 'Verify'}
+                    </button>
                     <button type="button" className="btn btn-small" onClick={p.onEdit} disabled={anyBusy}>
                         <Pencil size={12} /> Edit
                     </button>
@@ -464,6 +505,8 @@ function TaskCard(p: {
                         <span className="repl-dim">
                             {t.component}
                             {t.mode === 'history' ? ', history' : ''}
+                            {t.softDelete ? ', keeps deleted rows' : ''}
+                            {t.site ? `, site ${t.site}` : ''}
                         </span>
                         <span>
                             {t.backlog > 0
@@ -482,7 +525,14 @@ function TaskCard(p: {
                 ))}
             </div>
 
-            {p.outcome ? <OutcomeView outcome={p.outcome} /> : null}
+            {p.outcome ? (
+                <OutcomeView
+                    outcome={p.outcome}
+                    onRepair={p.onRepair}
+                    armed={(table, target) => p.armed === `${s.name}:repair:${target}:${table}`}
+                    busy={anyBusy}
+                />
+            ) : null}
 
             {p.open ? (
                 <div className="repl-detail">
@@ -555,7 +605,7 @@ function TaskCard(p: {
                                     className="btn btn-small btn-icon-danger"
                                     onClick={() => p.onDestroy('remove')}
                                     disabled={anyBusy || s.running}
-                                    title={s.running ? 'Stop it first' : "Drop its slot and publication at the source, and what it kept here"}
+                                    title={s.running ? 'Stop it first' : 'Drop what it made at the source (a PostgreSQL slot and publication) and what it kept here'}
                                 >
                                     {p.armed === `${s.name}:remove` ? 'Click again to remove' : 'Remove'}
                                 </button>
@@ -576,9 +626,72 @@ function TaskCard(p: {
     );
 }
 
-function OutcomeView({ outcome }: { outcome: Outcome }) {
+function OutcomeView({
+    outcome,
+    onRepair,
+    armed,
+    busy,
+}: {
+    outcome: Outcome;
+    onRepair: (table: string, target: string) => void;
+    armed: (table: string, target: string) => boolean;
+    busy: boolean;
+}) {
     if (outcome.kind === 'error') return <div className="modal-error">{outcome.text}</div>;
     if (outcome.kind === 'note') return <div className="repl-note">{outcome.text}</div>;
+    if (outcome.kind === 'verify') {
+        return (
+            <table className="repl-table">
+                <thead>
+                    <tr>
+                        <th>Target</th>
+                        <th>Table</th>
+                        <th>Source rows</th>
+                        <th>Target rows</th>
+                        <th />
+                        <th />
+                    </tr>
+                </thead>
+                <tbody>
+                    {outcome.data.map(v => {
+                        const differ = v.missing + v.extra + v.different;
+                        return (
+                            <tr key={`${v.target}:${v.table}`}>
+                                <td>{v.target}</td>
+                                <td>{v.table}</td>
+                                <td>{v.sourceRows ?? '?'}</td>
+                                <td>{v.targetRows ?? '?'}</td>
+                                <td>
+                                    <span className={v.matches ? 'repl-ok-text' : 'repl-err-text'}>
+                                        {v.matches
+                                            ? 'same'
+                                            : differ > 0
+                                              ? `${v.missing} missing, ${v.extra} extra, ${v.different} different${v.confirmed ? '' : ' (unconfirmed)'}`
+                                              : 'not checked'}
+                                    </span>
+                                    {v.sample.length ? <div className="repl-dim">e.g. {v.sample.join('; ')}</div> : null}
+                                    {v.note ? <div className="repl-dim">{v.note}</div> : null}
+                                </td>
+                                <td>
+                                    {differ > 0 ? (
+                                        <button
+                                            type="button"
+                                            className="btn btn-small"
+                                            onClick={() => onRepair(v.table, v.target)}
+                                            disabled={busy}
+                                            title="Rewrite these rows from the source between batches, and delete the ones it no longer has"
+                                        >
+                                            {armed(v.table, v.target) ? 'Click again to repair' : 'Repair'}
+                                        </button>
+                                    ) : null}
+                                </td>
+                            </tr>
+                        );
+                    })}
+                </tbody>
+            </table>
+        );
+    }
     if (outcome.kind === 'compare') {
         return (
             <table className="repl-table">
@@ -632,12 +745,7 @@ function OutcomeView({ outcome }: { outcome: Outcome }) {
                     {m}
                 </div>
             ))}
-            {source?.server ? (
-                <div className="repl-dim">
-                    PostgreSQL {source.server.versionNum}, wal_level {source.server.walLevel}, slots{' '}
-                    {source.server.usedSlots}/{source.server.maxSlots}
-                </div>
-            ) : null}
+            {source?.summary ? <div className="repl-dim">{source.summary}</div> : null}
             {(source?.tables ?? []).map(([table, key]) => (
                 <div key={table} className="repl-dim">
                     {table}: rows matched on {key.join(', ')}

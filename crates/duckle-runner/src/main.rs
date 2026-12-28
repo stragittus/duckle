@@ -62,6 +62,7 @@ mod swarm_relay;
 mod mcp_http;
 mod xsd_cmd;
 mod serve;
+mod serve_http;
 
 const USAGE: &str = "\
 duckle-runner - run a Duckle pipeline headlessly
@@ -953,6 +954,9 @@ pub(crate) fn apply_env_pass(doc: &mut PipelineDoc, workspace: &Path, env_path: 
     // RefCell so the (shared) closure can record warnings without becoming
     // FnMut (substitute_deep takes &impl Fn).
     let warned = std::cell::RefCell::new(std::collections::HashSet::<String>::new());
+    // GHSA-fpvx-vmxc-wxxr: every value put in, from whichever tier, so a run's errors are
+    // redacted of it.
+    let resolved = std::cell::RefCell::new(std::collections::BTreeMap::new());
     let lookup = |name: &str| -> Option<String> {
         if let Ok(v) = std::env::var(name) {
             return Some(v);
@@ -963,7 +967,10 @@ pub(crate) fn apply_env_pass(doc: &mut PipelineDoc, workspace: &Path, env_path: 
         re.replace_all(s, |caps: &regex::Captures| {
             let name = caps[1].trim();
             match lookup(name) {
-                Some(v) => v,
+                Some(v) => {
+                    resolved.borrow_mut().insert(format!("${{ENV:{name}}}"), v.clone());
+                    v
+                }
                 None => {
                     if warned.borrow_mut().insert(name.to_string()) {
                         eprintln!("duckle-runner: ${{ENV:{}}} is unresolved (set it in the environment or secrets.env)", name);
@@ -980,6 +987,7 @@ pub(crate) fn apply_env_pass(doc: &mut PipelineDoc, workspace: &Path, env_path: 
             context::substitute_deep(props, &replace);
         }
     }
+    doc.resolved_secrets.extend(resolved.into_inner());
     Ok(())
 }
 

@@ -332,8 +332,9 @@
       <div id="repl-editor" class="card hidden" style="padding:14px;margin-top:16px">
         <b id="repl-editor-title">New task</b>
         <div class="sub" style="margin:6px 0 10px">
-          Put credentials in a saved connection (<code>connectionRef</code>) or <code>${ENV:NAME}</code>.
-          A secret shown as <code>***</code> keeps its saved value.
+          The source is <code>src.postgres</code>, <code>src.sqlserver</code> or <code>src.oracle</code> (tables as <code>schema.table</code>),
+          or <code>src.mysql</code> (tables as <code>database.table</code>). Put credentials in a saved connection (<code>connectionRef</code>)
+          or <code>${ENV:NAME}</code>. A secret shown as <code>***</code> keeps its saved value.
         </div>
         <textarea id="repl-json" class="inp" spellcheck="false" style="width:100%;min-height:280px;font-family:ui-monospace,monospace;font-size:12.5px"></textarea>
         <div style="display:flex;gap:10px;margin-top:10px;align-items:center">
@@ -546,7 +547,7 @@ const TITLES={overview:['Overview','Pipelines grouped by job, with their latest 
   catalog:['Catalog','What this workspace reads and writes, and who owns it.'],
   batches:['Batches','Queued work, and how far the workers have got.'],
   backfills:['Backfills','Re-run a partitioned pipeline over a range of dates, slice by slice.'],
-  replication:['Replication','Tables in other databases kept in step with a PostgreSQL source, change by change.'],
+  replication:['Replication','Tables in other databases kept in step with a PostgreSQL, MySQL, SQL Server or Oracle source, change by change.'],
   plans:['Plans','Several pipelines, in an order you chose.'],
   people:['People','Who may use this console, and which machines may.'],
   audit:['Audit','Who did what through this console, and who was turned away.']};
@@ -1132,11 +1133,14 @@ async function loadReplication(){
 async function openReplication(name, quiet){
   const r = await api('/api/replications?task=' + encodeURIComponent(name)) || {};
   if(r.error){ if(!quiet) toast(r.error, 'err'); return; }
+  // The card is drawn again every few seconds: what a check found, and a
+  // button armed in it, stay while it is.
+  const kept = quiet && REPL_OPEN === name ? $('repl-check') : null;
   REPL_OPEN = name;
   const s = r.status || {};
   const op = canOperate();
   const targets = (s.targets || []).map(g => `
-    <div style="margin-top:14px"><b>${esc(g.name)}</b> <span class="muted">${esc(g.component)} &middot; ${esc(g.mode)}
+    <div style="margin-top:14px"><b>${esc(g.name)}</b> <span class="muted">${esc(g.component)} &middot; ${esc(g.mode)}${g.softDelete ? ' &middot; keeps deleted rows' : ''}${g.site ? ' &middot; site ' + esc(g.site) : ''}
       &middot; applied batch ${g.appliedSeq} &middot; ${g.backlog} waiting ${replLatency(g.latencySeconds) ? '&middot; ' + replLatency(g.latencySeconds) : ''}</span>
       ${g.error ? `<div style="color:var(--red);margin-top:4px">${esc(g.error)} <span class="muted">(${g.failures} in a row)</span></div>` : ''}
       <table style="margin-top:6px"><thead><tr><th>Table</th><th>Phase</th><th>Copied</th><th>Inserts</th><th>Updates</th><th>Deletes</th><th></th></tr></thead><tbody>
@@ -1152,14 +1156,15 @@ async function openReplication(name, quiet){
   $('repl-detail').innerHTML = `<div class="card" style="padding:14px">
     <b>${esc(name)}</b> ${replState(s)}
     <div class="sub" style="margin:6px 0 4px">
-      slot <code>${esc(s.slot || '')}</code> &middot; captured batch ${s.capturedSeq || 0}${s.capturedLsn ? ' to ' + esc(s.capturedLsn) : ''}
-      ${s.lastCommitTs ? '&middot; last change committed ' + esc(s.lastCommitTs) : ''} &middot; source keeps ${replMb(s.lagBytes)} of log for it
+      ${s.slot ? `slot <code>${esc(s.slot)}</code> &middot; ` : ''}captured batch ${s.capturedSeq || 0}${s.capturedLsn ? ' to ' + esc(s.capturedLsn) : ''}
+      ${s.lastCommitTs ? '&middot; last change committed ' + esc(s.lastCommitTs) : ''} &middot; ${s.slot ? `source keeps ${replMb(s.lagBytes)} of log for it` : `${replMb(s.lagBytes)} of log not read yet`}
     </div>
     ${s.message ? `<div class="sub">${esc(s.message)}</div>` : ''}
     ${s.definitionError ? `<div style="color:var(--red)">${esc(s.definitionError)}</div>` : ''}
     <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
       ${op ? `<button class="btn" onclick="replCheck(${jsq(name)},'validate',this)">Check source</button>
-              <button class="btn" onclick="replCheck(${jsq(name)},'compare',this)">Compare row counts</button>` : ''}
+              <button class="btn" onclick="replCheck(${jsq(name)},'compare',this)">Compare row counts</button>
+              <button class="btn" onclick="replCheck(${jsq(name)},'verify',this)" title="Compare every row by its key">Verify rows</button>` : ''}
       ${isAdmin() ? `<button class="btn" onclick="editReplication(${jsq(name)})">Edit definition</button>
               <button class="btn" onclick="replDestroy(${jsq(name)},'reset',this)">Reset</button>
               <button class="btn" onclick="replDestroy(${jsq(name)},'remove',this)">Remove</button>` : ''}
@@ -1172,6 +1177,7 @@ async function openReplication(name, quiet){
         <td class="col-v">${esc(e.by || '')}</td><td class="col-v">${esc(e.message)}</td></tr>`).join('')
         || '<tr><td class="muted">Nothing yet.</td></tr>'}</tbody></table></div>
   </div>`;
+  if(kept) $('repl-check').replaceWith(kept);
 }
 
 async function replPost(path, body){
@@ -1189,7 +1195,9 @@ async function replAction(name, action, extra, btn){
 }
 
 async function replCheck(name, action, btn){
-  btn.disabled = true; $('repl-check').textContent = action === 'validate' ? 'Checking the source...' : 'Counting rows...';
+  btn.disabled = true;
+  $('repl-check').textContent = action === 'validate' ? 'Checking the source...'
+    : action === 'verify' ? 'Comparing every row (a running task is given time to catch up)...' : 'Counting rows...';
   const r = await replPost('/api/replications', { action, task: name });
   btn.disabled = false;
   if(r.error){ $('repl-check').innerHTML = `<span style="color:var(--red)">${esc(r.error)}</span>`; return; }
@@ -1199,8 +1207,20 @@ async function replCheck(name, action, btn){
     if(src.error) lines.push(`<span style="color:var(--red)">${esc(src.error)}</span>`);
     for(const p of (src.problems || [])) lines.push(`<span style="color:var(--red)">${esc(p)}</span>`);
     for(const w of (src.warnings || [])) lines.push(`<span style="color:var(--amber)">${esc(w)}</span>`);
-    if(src.server && !(src.problems || []).length && !src.error) lines.unshift(`<span class="pill p-ok">ready</span> PostgreSQL ${esc(src.server.versionNum)}, wal_level ${esc(src.server.walLevel)}`);
+    if(src.server && !(src.problems || []).length && !src.error) lines.unshift(`<span class="pill p-ok">ready</span> ${esc(src.summary || '')}`);
     $('repl-check').innerHTML = lines.join('<br>');
+  } else if(action === 'verify'){
+    $('repl-check').innerHTML = `<table><thead><tr><th>Target</th><th>Table</th><th>Source</th><th>Target</th><th></th><th></th></tr></thead><tbody>${
+      (r.verification || []).map(v => {
+        const differ = v.missing + v.extra + v.different;
+        const verdict = v.matches ? '<span class="pill p-ok">same</span>'
+          : differ ? `<span class="pill p-err">${v.missing} missing, ${v.extra} extra, ${v.different} different</span>${v.confirmed ? '' : ' <span class="muted">unconfirmed</span>'}`
+          : '<span class="pill p-run">not checked</span>';
+        return `<tr><td>${esc(v.target)}</td><td><code style="font-size:12px">${esc(v.table)}</code></td>
+        <td class="col-v">${v.sourceRows ?? '?'}</td><td class="col-v">${v.targetRows ?? '?'}</td>
+        <td>${verdict}${(v.sample || []).length ? `<div class="muted">e.g. ${esc(v.sample.join('; '))}</div>` : ''}${v.note ? `<div class="muted">${esc(v.note)}</div>` : ''}</td>
+        <td style="text-align:right">${differ ? `<button class="btn" onclick="replRepair(${jsq(name)},${jsq(v.table)},${jsq(v.target)},this)">Repair</button>` : ''}</td></tr>`;
+      }).join('')}</tbody></table>`;
   } else {
     $('repl-check').innerHTML = `<table><thead><tr><th>Target</th><th>Table</th><th>Source</th><th>Target</th><th></th></tr></thead><tbody>${
       (r.comparison || []).map(c => `<tr><td>${esc(c.target)}</td><td><code style="font-size:12px">${esc(c.table)}</code></td>
@@ -1208,6 +1228,23 @@ async function replCheck(name, action, btn){
         <td>${c.matches ? '<span class="pill p-ok">same</span>' : '<span class="pill p-err">different</span>'}
         <span class="muted">${esc(c.note || (c.backlog ? c.backlog + ' batch(es) still to apply' : ''))}</span></td></tr>`).join('')}</tbody></table>`;
   }
+}
+
+// A repair deletes the rows the source no longer has, so it asks for a
+// second click, as the destructive buttons do.
+async function replRepair(name, table, target, btn){
+  if(!btn.dataset.armed){
+    btn.dataset.armed = '1'; const was = btn.textContent;
+    btn.textContent = 'Click again: rewrite these rows';
+    setTimeout(() => { delete btn.dataset.armed; btn.textContent = was; }, 5000);
+    return;
+  }
+  btn.disabled = true;
+  const r = await replPost('/api/replications', { action: 'repair', task: name, table, target });
+  btn.disabled = false;
+  if(r.error){ toast(r.error, 'err'); return; }
+  $('repl-check').textContent = `The rows that differ in ${table} on ${target} will be put right on the next pass. Verify again to see them match.`;
+  await loadReplication();
 }
 
 // Destructive, so the button asks for a second click rather than a dialog.

@@ -18,35 +18,19 @@
         els.forEach(function (el) { io.observe(el); });
     }
 
-    // The cursor: the Duckle mark rides the pointer, as the reference's mascot does. Only for
-    // a mouse; the system cursor is hidden from the first move, and text fields keep their caret.
-    (function () {
-        if (!w.matchMedia || !w.matchMedia('(hover: hover) and (pointer: fine)').matches) return;
-        var mark = d.createElement('div');
-        mark.className = 'cursor';
-        mark.setAttribute('aria-hidden', 'true');
-        d.body.appendChild(mark);
-        d.addEventListener('pointermove', function (e) {
-            if (e.pointerType !== 'mouse') return;
-            mark.style.transform = 'translate3d(' + e.clientX + 'px,' + e.clientY + 'px,0)';
-            mark.classList.toggle('on', !(e.target.closest && e.target.closest('input, textarea, select')));
-            root.classList.add('cursor-on');
-        }, { passive: true });
-        d.addEventListener('mouseout', function (e) { if (!e.relatedTarget) mark.classList.remove('on'); });
-    })();
-
-    // Now and then Duckle Cloud flies across towing a sign-up banner: first 4 s into a visit,
-    // then at most every 90 s, counted across pages. Never with reduced motion or once the
-    // visitor has joined the list; not again this session once they wave it off (its x, or
-    // Escape). It waits while the menu or a form is open, or the tab is hidden.
+    // Now and then a cloud with the Duckle mark flies across towing a Download banner: first
+    // 4 s into a visit, then at most every 90 s, counted across pages. Never with reduced
+    // motion or once the visitor has followed a Download link; not again this session once
+    // they wave it off (its x, or Escape). It waits while the menu or a form is open, or the
+    // tab is hidden.
     (function () {
         var fly = d.getElementById('fly');
         if (!fly || still) return;
-        var KEY = 'duckle-fly', FIRST = 4000, GAP = 90000, timer = 0;
+        var KEY = 'duckle-fly', GOT = 'duckle-downloaded', FIRST = 4000, GAP = 90000, timer = 0;
         var read = function (store, k) { try { return w[store].getItem(k); } catch (e) { return null; } };
         var note = function (v) { try { w.sessionStorage.setItem(KEY, v); } catch (e) {} };
-        var joined = function () { return read('localStorage', 'duckle-cloud-joined'); };
-        if (joined() || read('sessionStorage', KEY) === 'off') return;
+        var got = function () { return read('localStorage', GOT); };
+        if (got() || read('sessionStorage', KEY) === 'off') return;
         var land = function (again) {
             fly.classList.remove('go');
             fly.hidden = true;
@@ -54,7 +38,7 @@
             if (again) timer = setTimeout(launch, GAP);
         };
         var launch = function () {
-            if (joined()) return;
+            if (got()) return;
             if (d.hidden || root.classList.contains('menu-open') || d.querySelector('.modal-overlay:not([hidden])')) {
                 timer = setTimeout(launch, 5000);
                 return;
@@ -65,7 +49,12 @@
         };
         var off = function () { land(false); note('off'); };
         fly.addEventListener('animationend', function (e) { if (e.animationName === 'fly-across') land(true); });
-        fly.querySelector('.fly-go').addEventListener('click', function () { land(true); });
+        // A Download link anywhere, the banner's own included, means the visitor has Duckle.
+        d.addEventListener('click', function (e) {
+            if (!(e.target.closest && e.target.closest('a[href$="/releases/latest"]'))) return;
+            try { w.localStorage.setItem(GOT, '1'); } catch (err) {}
+            land(false);
+        });
         fly.querySelector('.fly-x').addEventListener('click', off);
         d.addEventListener('keydown', function (e) { if (e.key === 'Escape' && !fly.hidden) off(); });
         timer = setTimeout(launch, Math.max(FIRST, (+read('sessionStorage', KEY) || 0) + GAP - Date.now()));

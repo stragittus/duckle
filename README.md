@@ -267,7 +267,7 @@ The crew has no fixed size. In the **Crew** tab, add as many agents as you like 
 
 Every step is a call to Duckle's own MCP tools, so a swarm can do nothing an agent connected over MCP could not. It writes one new pipeline of its own (`pipelines/swarm_*.json`) and never one you made, and its tools read only the workspace. Its checks are Duckle quality gates (`qa.unique`, `qa.notnull`, `qa.reconcile` and the like), so they stay in the pipeline and run every time it does. The canvas follows along: steps appear as they are written, and each run lights them up with their row counts.
 
-**A replication task instead of a pipeline.** Switch the mission from **Pipeline** to **Replication task**, and the crew works on a [Duckle Replication](#duckle-replication-tables-kept-in-step-across-databases-and-regions-replicate) task: a new one named from the goal (`replications/swarm_*.json`), or one you pick. Discover finds the saved connections and the source tables, Design plans each target, Build saves the definition and validates it against the source, Test starts the task and compares every table with its source, Repair fixes the definition, copies a table again or restarts the task (and resets it only when nothing else can recover it), and Review reports what it keeps in step, its latency and its backlog. Every tool acts on that one task, whatever name an agent passes: the swarm can list the workspace's other tasks but never change them, and no stage can remove a task. Each change goes into the task's event log under the agent's name (`swarm agent Tester`). In the web editor a replication swarm needs the admin role, as saving a task does, and the log also names who launched it (`swarm agent Tester for alice`). When it finishes, one click opens the task in the Replication window.
+**A replication task instead of a pipeline.** Switch the mission from **Pipeline** to **Replication task**, and the crew works on a [Duckle Replication](#duckle-replication-tables-kept-in-step-across-databases-and-regions-replicate) task: a new one named from the goal (`replications/swarm_*.json`), or one you pick. Discover finds the saved connections and the source tables, Design plans each target, Build saves the definition and validates it against the source, Test starts the task and compares every table with its source row by row, Repair fixes the definition, puts right the rows that differ, copies a table again or restarts the task (and resets it only when nothing else can recover it), and Review reports what it keeps in step, its latency and its backlog. Every tool acts on that one task, whatever name an agent passes: the swarm can list the workspace's other tasks but never change them, and no stage can remove a task. Each change goes into the task's event log under the agent's name (`swarm agent Tester`). In the web editor a swarm of either kind needs the admin role, as saving a pipeline or a task does, and the log also names who launched it (`swarm agent Tester for alice`). When it finishes, one click opens the task in the Replication window.
 
 Any model that can call tools:
 
@@ -414,7 +414,7 @@ flowchart LR
 | | How | What you get |
 |---|---|---|
 | **Server** | `duckle-runner serve --workspace /srv/pipelines` | Headless web console, cron scheduler, roles, audit log, alerts |
-| **Docker** | `Dockerfile.web` | The same console in a container, behind your own ingress |
+| **Docker** | `docker compose -f docker-compose.web.yml up -d` | The web editor from the published image, `ghcr.io/slothflowlabs/duckle-web`, behind your own ingress; run `duckle-runner serve` in it for the console and its scheduler ([Docker setup](docs/current/installation.md#4-running-the-web-editor-in-docker)) |
 | **CI** | `duckle-runner --pipeline p.json` | Any runner. Exit codes and NDJSON logs, nothing to install |
 | **Standalone** | **Build Pipeline** | One self-contained executable. Drop it on a box, run it from cron or systemd |
 | **Desktop** | The app | Author, debug and inspect. Optional, and never required to run anything |
@@ -2402,8 +2402,11 @@ MySQL's `--ssl-mode`, preferred by default.
 ### Duckle Replication: tables kept in step across databases and regions (`replicate`)
 
 A replication task keeps tables in other databases, in another region or on
-another engine, in step with a PostgreSQL source, change by change. It reads
-the source's change log once, through one replication slot, stores each batch
+another engine, in step with a PostgreSQL, MySQL, SQL Server or Oracle source,
+change by change. It reads the source's change log once, through one
+replication slot on PostgreSQL, as a replica reads the binary log on MySQL,
+from the change tables SQL Server's change data capture fills, or from
+Oracle's redo with LogMiner, stores each batch
 of changes in the workspace, and applies every insert, update, delete and
 truncate to each target in commit order. Open it from **Home > Operate >
 Replication** in the desktop app or in `duckle serve`'s web editor, from the
@@ -2432,6 +2435,8 @@ duckle-runner replicate validate orders-eu --workspace ws   # the source, each t
 duckle-runner replicate start orders-eu --workspace ws      # runs in the background until stopped
 duckle-runner replicate status orders-eu --workspace ws     # each target and table: copied, applied, how far behind
 duckle-runner replicate compare orders-eu --workspace ws    # row counts at the source and on each target
+duckle-runner replicate verify orders-eu --workspace ws     # every row, by its key: missing, extra, different
+duckle-runner replicate repair orders-eu --table public.orders --workspace ws  # put right what verify found
 duckle-runner replicate stop orders-eu --workspace ws       # after the batch in flight
 ```
 
@@ -2440,16 +2445,46 @@ and copies everything afresh, `remove --yes` drops the slot and the publication
 so the source stops keeping log for the task, and `events` lists what happened
 and who asked for it. `--json` prints any of them for a script.
 
-**First a copy, then the changes.** The slot is made before a table is first
-copied, so a change made during the copy is applied after it, by key. A
-*mirror* target (the default) holds the same rows as the source: an insert or
-update lands by primary key, a delete removes the row, a key change moves it,
-and a truncate empties the table. A *history* target keeps every change as a
-row of its own, with `_duckle_op`, `_duckle_lsn`, `_duckle_xid` and
+**First a copy, then the changes.** The slot is made (on MySQL and SQL Server,
+the place in the log is fixed) before a table is first copied, and no table is
+copied until it is, so a change made during the copy is applied after it, by
+key. A *mirror* target (the default) holds the same rows as the source: an
+insert or update lands by primary key, a delete removes the row, a key change
+moves it, and a truncate empties the table. A *history* target keeps every
+change as a row of its own, with `_duckle_op`, `_duckle_lsn`, `_duckle_xid` and
 `_duckle_commit_ts`, and deletes nothing; `ORDER BY _duckle_batch, _duckle_seq`
-reads it in commit order, the first copy being batch 0. `initialLoad` is
+reads it in commit order, the first copy being batch 0. A reload, or a table
+taken out of the definition and added back, keeps that history and adds a
+fresh copy after it, as `_duckle_seq` 0 of the batch after every one stored
+before the copy, ahead of that batch's changes; two copies with no change
+between them share that place, and `_duckle_change_id` puts the later one
+last. `initialLoad` is
 `overwrite` (the default), `truncate` to keep the target's own table
-definition, or `none` when the target already holds the rows.
+definition, or `none` when the target already holds the rows. An Oracle,
+Snowflake or Databricks target, or a SQL Server one with `bulk` off, keeps its
+table definition either way: a copy into it empties the table and loads it, so
+a reload never leaves a second copy, and a copy of an empty table leaves it
+empty, as does a truncate with no row after it. A PostgreSQL or
+MySQL target writes each row by its key, so a table of its own (`truncate` or
+`none`) needs a primary key or a unique index on exactly the key, and the
+target says so until it has one. A copy into MySQL makes a text or uuid
+column TEXT and a bytes one BLOB, which MySQL keys only by a prefix, so a key
+column of either is made `VARCHAR(255)` or `VARBINARY(255)`, which holds at
+most 255 characters or bytes.
+
+**Keeping deleted rows.** A mirror target with `"softDelete": true` keeps a row
+the source deletes, marked instead of removed: `_duckle_deleted` is true and
+`_duckle_deleted_at` holds when the delete was committed. The row keeps the
+values it last had, even one written and deleted before the target applied
+either, and a key written again comes back live. A truncate marks every row
+the target held then, at its time. A copy (a reload, or a first copy into a
+table that has the two columns already) keeps the marked rows and marks any
+row the source no longer has at the time of the copy. `verify` and `compare`
+count only live rows, and a repair marks a row the source does not have
+instead of deleting it. With `initialLoad` `truncate` or `none` the target's
+own table needs the two columns, and the target says which to add until they
+are there. It is on PostgreSQL, MySQL, SQL Server, DuckDB and SQLite targets;
+a history target keeps every delete already.
 
 **Nothing lost, nothing applied twice.** A batch is written to the workspace
 before the source is told it may let go of that part of its log, each target
@@ -2458,6 +2493,28 @@ A transaction is never split, however large. A target that fails tries again,
 waiting twice as long each time up to five minutes, without holding up the
 others, and a source that cannot be reached does not stop the targets catching
 up on what is already stored. Applied batches are kept for `retainHours` (24).
+A target added later starts from a copy of every table, so it needs none of
+the batches already pruned; one with `initialLoad` `none` copies nothing and is
+given every batch still kept. A reload copies a table into such a target all
+the same, into its own table as `truncate` does; a history target keeps every
+change it holds, and the copy is added after them.
+
+**Verify and repair, row by row.** `verify` reads each table at the source as
+its first copy does, and the target's copy through DuckDB, joins the two on
+the key and counts the rows each target is missing, has extra (or more than
+once), or holds different, with a few of their keys. Values are compared as
+the target holds them, so a narrower column there is not taken for rows that
+differ. While the task runs, a row whose change is still on its way would look
+different too: when rows differ, `verify` waits (`--wait`, 60 s) for the task
+to finish a pass with nothing left to do, then looks again and counts only the
+rows that still differ with neither side changed in between. A task that is
+not running cannot be caught up, so what it finds is marked unconfirmed.
+`repair --table` puts right the keys the last verify found: the running task,
+between batches, rewrites those rows from the source as it is then and deletes
+the ones the source no longer has, so no change can land on a row between the
+repair reading it and writing it. No other row is written. A stopped task does
+it when it next runs. `verify` reads PostgreSQL, MySQL, SQL Server, DuckDB and
+SQLite targets.
 
 **What it refuses.** A table PostgreSQL could not identify rows of, with no
 primary key or with `REPLICA IDENTITY NOTHING`, is refused before it is added
@@ -2467,8 +2524,79 @@ FULL` with no key can go to a history target, not a mirror, which matches rows
 on a key. A slot that disappeared, dropped or
 invalidated by `max_slot_wal_keep_size`, is not silently made again, which
 would skip every change in between: the task stops and says so, and `reset`
-copies afresh. A column added at the source is added to a PostgreSQL target;
-any other target stops and names the column to add, then carries on by itself.
+copies afresh. A column added at the source is added to a PostgreSQL target,
+typed as the source declares it; any other target stops and names the column to
+add, then carries on by itself once it is there (an Oracle, Snowflake or
+Databricks target after a `reload` of the table).
+
+**A MySQL source.** Name `src.mysql` as the source and its tables as
+`database.table`. The server must log rows whole (`binlog_format` `ROW` and
+`binlog_row_image` `FULL`, as MySQL 8 does by default, and
+`binlog_row_value_options` not `PARTIAL_JSON`), and the user needs `REPLICATION
+SLAVE` and `REPLICATION CLIENT`. Nothing is made at the source: the task keeps
+its own place in the binary log, as `file:position`, and the server keeps its
+logs for `binlog_expire_logs_seconds` whether the task has read them or not, so
+a task stopped for longer than that is refused, not carried on with changes
+missing, and `reset` copies afresh. A mirror needs a primary key, or a unique
+key of `NOT NULL` columns. A row reads the same whether it came with the first
+copy or from the log afterwards: a `TIMESTAMP` in the server's time zone,
+`TIME` and `JSON` as MySQL writes them. A column added while the task is behind
+needs the log to name its columns (`binlog_row_metadata` `FULL`); under
+`MINIMAL`, MySQL's default, the task stops rather than risk a value landing in
+the wrong column, and says to set it to `FULL` and `reset`.
+
+**A SQL Server source.** Name `src.sqlserver` as the source and its tables as
+`schema.table` (`dbo.orders`). Change data capture must be on for the database
+(`sys.sp_cdc_enable_db`) and for each table (`sys.sp_cdc_enable_table`), and
+SQL Server Agent must run its capture job (Azure SQL Database runs it by
+itself); `validate` names the statement for whatever is missing. The user needs
+to read the tables and the `cdc` schema, as `db_owner` can. Nothing is made at
+the source: the task keeps its own place, an LSN, and SQL Server's cleanup job
+removes captured changes after its retention (three days by default) whether
+the task has read them or not, so a task stopped for longer is refused, not
+carried on with changes missing, and `reset` copies afresh. A mirror needs a
+primary key, or a unique key of `NOT NULL` columns. A row reads the same
+whether it came with the first copy or from the change tables afterwards. Only
+the columns a capture instance records are replicated: a column added at the
+source is replicated once a second capture instance is made for the table
+(`@capture_instance`). The task moves to it where it starts, adds the column to
+a PostgreSQL target, and says to `reload` the table for the values written
+before. Drop the old instance once the task has read past the new one's start:
+dropped sooner, it takes changes the task has not read with it, and the task
+refuses to carry on until `reset`. SQL Server refuses `TRUNCATE` on a captured
+table, and `geometry`, `geography`, `hierarchyid` and `sql_variant` columns are
+not replicated.
+
+**An Oracle source.** Name `src.oracle` as the source, with the settings the
+`src.oracle` component takes (`connect`, `user`, `password`, or a saved
+connection), and its tables as `OWNER.TABLE` in capitals (`HR.ORDERS`).
+Connect to the pluggable database that holds the tables, not the root
+container. The task reads the redo with LogMiner, so the database must be in
+`ARCHIVELOG` mode with minimal supplemental logging on (`ALTER DATABASE ADD
+SUPPLEMENTAL LOG DATA`), and each table must log all its columns (`ALTER TABLE
+... ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS`); `validate` names the statement
+for whatever is missing. The user needs `LOGMINING`, `EXECUTE` on
+`DBMS_LOGMNR`, `SELECT` on `V$DATABASE`, `V$TRANSACTION`, `V$LOG`,
+`V$ARCHIVED_LOG` and `V$LOGMNR_CONTENTS`, and `CREATE TABLE` with a quota:
+before each read the task commits to a table of its own,
+`DUCKLE_REPLICATION_FLUSH`, one row per task, and waits for the write, so no
+commit is passed over for its redo not being on disk yet. `remove` deletes the
+task's row, and the table once it is empty. A transaction still open when a
+read ends is read whole the next time. Oracle keeps archived redo until it is
+deleted (by RMAN or a retention policy): a task stopped for longer than that is
+refused, not carried on with changes missing, and `reset` copies afresh. A
+mirror needs a primary key, or a unique key of `NOT NULL` columns. A row reads
+the same whether it came with the first copy or from the redo afterwards:
+`NUMBER` with a precision as `BIGINT` or `DECIMAL`, `NUMBER` without one and
+`FLOAT` as exact text, `DATE` and `TIMESTAMP` as `TIMESTAMP`, a time zone as
+`TIMESTAMPTZ` in UTC, `INTERVAL` as text and `RAW` as `BLOB`. `CLOB`, `NCLOB`
+and `BLOB` columns are left out with a warning, as the redo does not carry
+their values with the row, and a table with a column of another type
+(`BOOLEAN`, `JSON`, `XMLTYPE`, `LONG`, an object type) is refused. `TRUNCATE`
+empties the target. A column added at the source comes with the rows written
+after it, as from PostgreSQL. A table that stops logging all its columns stops
+the task until it logs them again, and a column dropped or changed to another
+type stops it until `reset`.
 
 **Running it.** `start` runs a task in a process of its own, so it keeps going
 after the window that started it closes. Under `duckle serve`, a task that was
@@ -2477,17 +2605,65 @@ is started again within 30 seconds, and one that cannot be started is tried
 less and less often, up to every 15 minutes; a stopped task stays stopped. A definition
 edited while the task runs is picked up between batches. Status reports each
 target's backlog and how far behind it is, and how much log the source holds
-for the task, with a warning past `maxLagMb` (4096).
+for the task (on MySQL, SQL Server and Oracle, how much it has not read yet), with a
+warning past `maxLagMb` (4096).
 
-**Targets.** PostgreSQL, MySQL, SQL Server, DuckDB and SQLite, each run against
-a real database by the test suite, and each counted by `compare`. Oracle,
-Snowflake and Databricks go through the same sinks but have not yet been run
-against a live server, and `compare` cannot count them yet.
+**Targets in other regions.** A target in another region can be applied there,
+by a runner of its own, instead of across the network from where the source is
+read. Give the target a `site` and the task a `store` every site reaches:
+
+```json
+"targets": [
+  { "name": "us", "componentId": "snk.postgres", "properties": { "connectionRef": "pg-us" } },
+  { "name": "eu", "componentId": "snk.postgres", "site": "eu",
+    "properties": { "connectionRef": "pg-eu" } }
+],
+"store": { "url": "s3://replication-bucket/duckle" }
+```
+
+Where the source is read, the runner applies the targets with no site and puts
+every batch in the store. In the other region, a runner started with
+`DUCKLE_REPLICATION_SITE=eu` and the same definition applies only the `eu`
+targets, from the store, and records there how far each one got. The store is
+`s3://` (or anything that speaks its API, such as MinIO), `gs://`,
+`az://`, or a folder every site can reach. Its credentials and settings go in
+`storageOptions` under the store's own names (`aws_region`,
+`aws_access_key_id`, `aws_endpoint`, `google_service_account_key`,
+`azure_storage_account_name` and the rest), with `${ENV:NAME}` for secrets.
+Any not given are read from the environment, as the cloud's own tools read
+them (`AWS_*`, `GOOGLE_*`, `AZURE_*`), and a name the store does not take is
+refused rather than ignored.
+
+A batch leaves the store once every target at every site has it and
+`retainHours` has passed; a site that has not reported yet keeps every batch.
+Each batch is checked against its digests where it lands. A second runner that
+reads the same source into the same store is refused, and a workspace keeps the
+site it first ran the task at. A site's first copy of a table reads the source
+directly, so each site needs the source's connection for that copy; every change
+after it comes from the store. Status where the source is read shows every
+target, those at other sites as it last heard from them (once a minute while it
+runs); at another site, it shows that site's own, and a reload is asked for at
+the site that applies the target. A reset where the source is read empties the
+task's part of the store first, and is refused while the store cannot be
+reached, so every other site starts over with it. Reset or remove the task at
+another site to clear what it applied there; only where the source is read do
+they let go of the source and the store. Anyone who can write to the store can
+change what lands on the targets, so give write access only to the sites that
+run the task. S3 (on MinIO) and folder stores are run by the test suite; Google
+Cloud Storage and Azure go through the same client but have not yet been run
+against the real services.
+
+**Sources and targets.** PostgreSQL, MySQL, SQL Server and Oracle sources, and
+PostgreSQL, MySQL, SQL Server, Oracle, DuckDB and SQLite targets, each run
+against a real database by the test suite. `compare` counts every target but
+Oracle, Snowflake and Databricks. Snowflake and Databricks targets go through
+the same sinks, tested against stand-ins for their APIs, and have not yet been
+run against the real services.
 
 **Who may do what.** Under `duckle serve`, a viewer sees tasks; an operator
-starts, stops, checks, compares and copies a table again; only an administrator
-writes a definition or resets or removes a task, in the web editor as on the
-console. Put credentials in a saved connection (`connectionRef`) or
+starts, stops, checks, compares, verifies, repairs and copies a table again;
+only an administrator writes a definition or resets or removes a task, in the
+web editor as on the console. Put credentials in a saved connection (`connectionRef`) or
 `${ENV:NAME}`: a password written into a definition is saved with a warning and
 shown as `***` wherever the definition is shown, and saving `***` back keeps the
 saved value.
@@ -2495,7 +2671,8 @@ saved value.
 **From an agent.** The MCP server's `replication_list`, `replication_status`,
 `replication_events`, `replication_save`, `replication_validate`,
 `replication_start`, `replication_stop`, `replication_reload`,
-`replication_compare`, `replication_reset` and `replication_remove` tools give
+`replication_compare`, `replication_verify`, `replication_repair`,
+`replication_reset` and `replication_remove` tools give
 Claude Code, Claude Desktop or any MCP client the same control, and
 `duckle serve` offers them at `/api/mcp` under the caller's role.
 
@@ -2507,8 +2684,8 @@ each `connectionRef` at a saved connection, save, check and start it yourself.
 **From the swarm.** Switch the swarm's mission to **Replication task** and a
 crew of agents sets up a new task from the goal, or takes on the one you pick:
 it saves and validates the definition, starts the task, compares every table
-with its source and repairs what the comparison finds, each change logged under
-the agent's name. See [Swarm mode](#swarm-mode-a-goal-in-a-tested-pipeline-out).
+with its source row by row and repairs what the comparison finds, each change
+logged under the agent's name. See [Swarm mode](#swarm-mode-a-goal-in-a-tested-pipeline-out).
 
 ### Backfill without the desktop app (`backfill`)
 
@@ -3687,6 +3864,8 @@ duckle-runner console list
 
 The split follows what an action can destroy, not which screen it lives on. It is why **deploying a pipeline needs `admin` while turning its schedule on needs `operator`**: shipping code to a host and deciding when trusted code runs are different sizes of decision.
 
+The web editor (`duckle-runner web`, the Docker image) draws its line at what the page hands the server. An operator opens pipelines and runs them as they are saved: the server runs the saved file, never the page's copy. Writing the workspace's files, schedules or plans, and anything that runs or connects to what the page sends (an edited pipeline, Autodetect, Browse, a live drift check, an agent swarm, pipeline code over MCP) needs `admin`. On the console, switching a schedule on stays an operator's.
+
 #### How a request is decided
 
 Three ways to prove who you are, one identity, one check, and every outcome recorded:
@@ -4169,7 +4348,7 @@ Validators split their input: passing rows continue on the main port, failures r
 | **Network relational DBs** | generic JDBC | Planned |
 | **Object storage** | S3, GCS, Azure Blob via DuckDB `httpfs` (MinIO / R2 / B2 via endpoint) | Available |
 | **Hugging Face** | Push to a Hugging Face Hub dataset repo (`snk.huggingface`): the upstream is materialized to Parquet and committed over the Hub API (create-repo → preupload → git-LFS → commit); write token required, repo auto-created (public or private) | Available |
-| **Cloud warehouses** | MotherDuck, Snowflake (PAT or JWT RS256; **upsert** + delete propagation via MERGE), BigQuery, Redshift, Databricks SQL (**upsert** + delete propagation via MERGE), Azure Synapse, **Teradata** (ODBC), **DuckDB Quack** (concurrent writers to remote DuckDB via the May 2026 protocol) | Available (Snowflake MERGE verified live against the SQL-API emulator) |
+| **Cloud warehouses** | MotherDuck, Snowflake (PAT or JWT RS256; **upsert** + delete propagation via MERGE, truncate + insert), BigQuery, Redshift, Databricks SQL (**upsert** + delete propagation via MERGE, truncate + insert), Azure Synapse, **Teradata** (ODBC), **DuckDB Quack** (concurrent writers to remote DuckDB via the May 2026 protocol) | Available (Snowflake MERGE verified live against the SQL-API emulator) |
 | **Run in Athena** | One DuckDB SQL statement run in Amazon Athena on its DuckDB engine (`snk.athena.execute`): an `INSERT` or `CREATE TABLE AS` over Iceberg tables in the Glue Data Catalog, spread over Athena's workers, with nothing coming back to Duckle. Self-contained, like Execute in Source | Available (AWS preview) |
 | **HTTP APIs** | REST (POST/PUT/PATCH batched JSON-array; configurable API-key auth header name), Webhook (one POST per row), GraphQL mutations | Available |
 | **SharePoint Server** | On premises, NTLM sign-in: each row added as a list item (numbers as numbers, date/times as ISO 8601), or the output uploaded as a document library file (CSV, TSV, Parquet, JSON, Excel), replacing an existing one or refusing to. An upstream with no rows changes nothing | Available |
@@ -4259,6 +4438,27 @@ Leave it blank and every row shares a single mark, which silently skips rows
 when each row is a different table. It is never inferred from the row's
 position, because that would move every watermark the moment the driving query
 is reordered.
+
+A row's `${ITER_ITEM_<COLUMN>}` goes into the child by where it lands, and so
+does any value from data a child is filled with: a run variable, a Run Job's
+variables, a batch item. In SQL that DuckDB reads (a SQL step, a SQL or DuckDB
+source's query, a SQL sink's statements, a filter's SQL, a HAVING, an assertion,
+a stage's SQL override, and the query of a PostgreSQL, MySQL, MariaDB,
+CockroachDB, Redshift, BigQuery, MotherDuck, DuckLake, pgvector or Quack source
+unless pushdown hands it to the database), a value between single quotes goes in
+as text with any quote in it doubled, so `WHERE name = '${ITER_ITEM_NAME}'`
+matches `O'Brien`, and a value between double quotes goes in as one name.
+Outside quotes, and in a setting whose language is not known (a query that
+pushdown hands to the database as written, a Python expression, a command), a
+value goes in as it is, and one holding a quote, `;`, `(`, `)`, `|`, `$`, a
+backtick, a bracket, `#`, a backslash, a comment marker or a control character
+is refused before the child runs, as is one that would join the text beside it
+into a comment or start a line with a dot; a command also refuses `&`, `<`, `>`,
+`{` and `}`. The error names the step, the setting and the variable, never the
+value. A path in a reader or writer that only opens the file goes in as it is,
+so a row naming `C:\in\O'Brien (1).xml` reads that file. The workspace's own
+context variables go in as written, as they always have, and each value goes in
+once: one that holds `${...}` is not filled again.
 
 Set **For Each -> Settings from columns** to fill the child's settings from each
 row, so one child pipeline loads tables of different shapes. Each pair is
@@ -4736,7 +4936,7 @@ to confirm the connection.
 
 ### Connect a remote agent over HTTPS
 
-Microsoft Copilot Studio, Microsoft 365 Copilot and other agents that call a URL, rather than start a process, can use the same tools from a Duckle server: `duckle-runner serve` and `duckle-runner web` (the Docker image) answer MCP at `/api/mcp`. The agent signs in with a console API key, and each tool needs the role its console counterpart needs: a `viewer` key reads, an `operator` key also runs saved pipelines, and landing pipeline code takes what deploying one takes (`admin` on the console). Paths stay inside the server's workspace, and the server picks the DuckDB binary. Setup, with the Copilot Studio and Microsoft 365 steps, is in the [MCP guide](docs/current/mcp.md#over-https-copilot-studio-microsoft-365-copilot-and-other-remote-agents).
+Microsoft Copilot Studio, Microsoft 365 Copilot and other agents that call a URL, rather than start a process, can use the same tools from a Duckle server: `duckle-runner serve` and `duckle-runner web` (the Docker image) answer MCP at `/api/mcp`. The agent signs in with a console API key, and each tool needs the role its console counterpart needs: a `viewer` key reads, an `operator` key also runs saved pipelines, and landing pipeline code takes what deploying one takes: `admin`, in the web editor as on the console. Paths stay inside the server's workspace, and the server picks the DuckDB binary. Setup, with the Copilot Studio and Microsoft 365 steps, is in the [MCP guide](docs/current/mcp.md#over-https-copilot-studio-microsoft-365-copilot-and-other-remote-agents).
 
 ### Manual / headless
 
@@ -4801,7 +5001,7 @@ The **Copy SQL** / **Export SQL** output is display-only and never executed. Sec
 
 ### Browse tables
 
-A database source's **Table** field has a **Browse** button next to it. It lists the tables and views the node's own connection can see, grouped by schema and filterable, and a click fills the table name and the source's schema field. The listing goes through the source the way a run does, a saved connection included, and the node's current table, SQL and pushdown are set aside, so a node already pointed at one table still lists them all. Refresh lists again after a schema change; up to 5,000 are shown. Available on PostgreSQL, CockroachDB, Redshift, pgvector, MySQL, MariaDB, MotherDuck, BigQuery, Quack, DuckLake, DuckDB files, SQLite, SQL Server and Azure Synapse. In `duckle serve`'s web editor it needs the operator role, as running the node does.
+A database source's **Table** field has a **Browse** button next to it. It lists the tables and views the node's own connection can see, grouped by schema and filterable, and a click fills the table name and the source's schema field. The listing goes through the source the way a run does, a saved connection included, and the node's current table, SQL and pushdown are set aside, so a node already pointed at one table still lists them all. Refresh lists again after a schema change; up to 5,000 are shown. Available on PostgreSQL, CockroachDB, Redshift, pgvector, MySQL, MariaDB, MotherDuck, BigQuery, Quack, DuckLake, DuckDB files, SQLite, SQL Server and Azure Synapse. In `duckle serve`'s web editor it needs the admin role: it connects with whatever the node says now, saved or not, and running an edited node is an administrator's.
 
 ### Cloud storage with no key at all
 

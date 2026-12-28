@@ -51,6 +51,12 @@ pub struct PipelineDoc {
     /// passes, so a hung run cannot hold its schedule however it was started.
     #[serde(default, rename = "maxRunSeconds", skip_serializing_if = "Option::is_none")]
     pub max_run_seconds: Option<u64>,
+    /// GHSA-fpvx-vmxc-wxxr: each value a resolver put in for `${ENV:...}` or
+    /// `${VAULT:...}`, keyed by the placeholder it replaced. A value is a secret
+    /// because of where it came from, so an error that quotes one is redacted
+    /// whatever property it landed in. Never written out: it holds the values.
+    #[serde(skip)]
+    pub resolved_secrets: BTreeMap<String, String>,
 }
 
 fn is_zero(v: &u32) -> bool {
@@ -1336,6 +1342,7 @@ pub fn compile_partial(
         resource_pool: pipeline.resource_pool.clone(),
         // And the same limit: a partial run is still a run of this pipeline.
         max_run_seconds: pipeline.max_run_seconds,
+        resolved_secrets: pipeline.resolved_secrets.clone(),
         parameters: Default::default(),
         nodes: pipeline
             .nodes
@@ -2253,9 +2260,10 @@ fn mongo_write_mode(props: &JsonValue, component_id: &str) -> Result<String, Eng
 /// that column equals `deleteValue` are removed from the target by key instead
 /// of being upserted - this is how CDC deletes (xf.cdc.diff change_type /
 /// DuckLake CDC) flow through. Returns None outside upsert mode or when unset.
-/// snk.snowflake `writeMode`: "append" (default) inserts, "overwrite" empties the
-/// target first. "upsert" is spelled by supplying key columns, so asking for both
-/// is a contradiction rather than a precedence question, and is refused.
+/// snk.snowflake `writeMode`: "append" (default) inserts; "overwrite" and
+/// "truncate" empty the target first. "upsert" is spelled by supplying key
+/// columns, so asking for both is a contradiction rather than a precedence
+/// question, and is refused.
 fn snowflake_truncate_first(props: &JsonValue, component_id: &str) -> Result<bool, EngineError> {
     let mode = string_prop(props, "writeMode")
         .or_else(|| string_prop(props, "mode"))
@@ -2266,17 +2274,17 @@ fn snowflake_truncate_first(props: &JsonValue, component_id: &str) -> Result<boo
         // unless a redundant writeMode sat beside it. An upsert merges into what is
         // already there, which is the one thing it certainly does not truncate.
         None | Some("append") | Some("insert") | Some("upsert") => Ok(false),
-        Some("overwrite") | Some("replace") => {
+        Some(m @ ("overwrite" | "replace" | "truncate")) => {
             if !upsert_keys_from(props, component_id)?.is_empty() {
                 return Err(EngineError::Config(format!(
-                    "{}: writeMode overwrite empties the table, and upsert keys merge into what is already there. Choose one.",
-                    component_id
+                    "{}: writeMode {} empties the table, and upsert keys merge into what is already there. Choose one.",
+                    component_id, m
                 )));
             }
             Ok(true)
         }
         Some(other) => Err(EngineError::Config(format!(
-            "{}: unknown writeMode {:?} - expected \"append\" or \"overwrite\"",
+            "{}: unknown writeMode {:?} - expected \"append\", \"overwrite\" or \"truncate\"",
             component_id, other
         ))),
     }
@@ -2287,6 +2295,18 @@ fn delete_column_from(props: &JsonValue) -> Option<String> {
         string_prop(props, "deleteColumn").filter(|s| !s.is_empty())
     } else {
         None
+    }
+}
+
+/// The columns a row flagged for delete sets on the row with its key, instead
+/// of deleting it, which keeps every other value: how a replication target
+/// that keeps deleted rows is written (`softDeleteColumns`). Empty: the row
+/// is deleted.
+pub(crate) fn soft_delete_columns_from(props: &JsonValue) -> Vec<String> {
+    if delete_column_from(props).is_some() {
+        columns_list(props, "softDeleteColumns")
+    } else {
+        Vec::new()
     }
 }
 
@@ -3250,6 +3270,8 @@ fn build_stage(
             upsert_keys: upsert_keys_from(&props, component_id)?,
             delete_column: delete_column_from(&props),
             delete_value: delete_value_from(&props),
+            truncate_first: string_prop(&props, "mode").as_deref() == Some("truncate"),
+            truncate_when_empty: props.get("truncateWhenEmpty").and_then(|v| v.as_bool()).unwrap_or(false),
         });
         (String::new(), StageKind::Sink, Some(from_view.to_string()))
     } else if component_id == "snk.oracle" {
@@ -3278,6 +3300,7 @@ fn build_stage(
             upsert_keys: upsert_keys_from(&props, component_id)?,
             delete_column: delete_column_from(&props),
             delete_value: delete_value_from(&props),
+            truncate_when_empty: props.get("truncateWhenEmpty").and_then(|v| v.as_bool()).unwrap_or(false),
         });
         (String::new(), StageKind::Sink, Some(from_view.to_string()))
     } else if component_id == "snk.redis" {
@@ -3382,6 +3405,8 @@ fn build_stage(
             upsert_keys: upsert_keys_from(&props, component_id)?,
             delete_column: delete_column_from(&props),
             delete_value: delete_value_from(&props),
+            soft_delete_columns: soft_delete_columns_from(&props),
+            truncate_when_empty: props.get("truncateWhenEmpty").and_then(|v| v.as_bool()).unwrap_or(false),
         });
         (String::new(), StageKind::Sink, Some(from_view.to_string()))
     } else if component_id == "snk.clickhouse" {
@@ -3629,6 +3654,7 @@ fn build_stage(
             delete_column: delete_column_from(&props),
             delete_value: delete_value_from(&props),
             truncate_first: snowflake_truncate_first(&props, component_id)?,
+            truncate_when_empty: props.get("truncateWhenEmpty").and_then(|v| v.as_bool()).unwrap_or(false),
         });
         (String::new(), StageKind::Sink, Some(from_view.to_string()))
     } else if component_id == "snk.salesforce" {
@@ -4815,6 +4841,7 @@ fn build_stage(
                 conflict_cols,
                 delete_column: delete_column_from(&props),
                 delete_value: delete_value_from(&props),
+                soft_delete_columns: soft_delete_columns_from(&props),
             });
             (String::new(), StageKind::Sink, Some(from_view.to_string()))
         } else {
@@ -5577,8 +5604,8 @@ fn build_stage(
                 let table = string_prop(&props, "tableName").filter(|s| !s.is_empty())?;
                 let schema = string_prop(&props, "schema").filter(|s| !s.is_empty());
                 let qualified = match schema {
-                    Some(s) => format!("\"{}\".\"{}\"", s, table),
-                    None => format!("\"{}\"", table),
+                    Some(s) => format!("{}.{}", quote_ident(&s), quote_ident(&table)),
+                    None => quote_ident(&table),
                 };
                 Some(format!("SELECT * FROM {}", qualified))
             })
@@ -6976,7 +7003,7 @@ fn build_stage(
             .or_else(|| {
                 let table = string_prop(&props, "tableName").filter(|s| !s.is_empty())?;
                 let schema = string_prop(&props, "schema").unwrap_or_else(|| "dbo".into());
-                Some(format!("SELECT * FROM [{}].[{}]", schema, table))
+                Some(format!("SELECT * FROM {}.{}", crate::ss_quote_ident(&schema), crate::ss_quote_ident(&table)))
             })
             .ok_or_else(|| EngineError::Config(format!("{}: query or tableName required", component_id)))?;
         sqlserver_source = Some(SqlServerSourceSpec {
@@ -6996,6 +7023,7 @@ fn build_stage(
             query,
             trust_cert: props.get("trustCert").and_then(|v| v.as_bool()).unwrap_or(false),
             encrypt: props.get("encrypt").and_then(|v| v.as_bool()).unwrap_or(true),
+            declared_types: props.get("declaredTypes").and_then(|v| v.as_bool()).unwrap_or(false),
         });
         (String::new(), StageKind::View, None)
     } else if component_id == "src.ducklake.maintain" {
@@ -7590,8 +7618,8 @@ fn build_stage(
             .or_else(|| {
                 let table = string_prop(&props, "tableName").filter(|s| !s.is_empty())?;
                 let qualified = match &database {
-                    Some(d) => format!("`{}`.`{}`", d, table),
-                    None => format!("`{}`", table),
+                    Some(d) => format!("{}.{}", crate::ch_quote_ident(d), crate::ch_quote_ident(&table)),
+                    None => crate::ch_quote_ident(&table),
                 };
                 Some(format!("SELECT * FROM {}", qualified))
             })
@@ -8091,8 +8119,10 @@ fn build_stage(
                 let db = database.clone()?;
                 let sch = schema.clone().unwrap_or_else(|| "PUBLIC".into());
                 Some(format!(
-                    "SELECT * FROM \"{}\".\"{}\".\"{}\"",
-                    db, sch, table
+                    "SELECT * FROM {}.{}.{}",
+                    crate::sf_quote_ident(&db),
+                    crate::sf_quote_ident(&sch),
+                    crate::sf_quote_ident(&table)
                 ))
             })
             .ok_or_else(|| EngineError::Config(format!("{}: query or (database+schema+tableName) required", component_id)))?;
@@ -8126,9 +8156,14 @@ fn build_stage(
             .or_else(|| {
                 let table = string_prop(&props, "tableName").filter(|s| !s.is_empty())?;
                 let qualified = match (&catalog, &schema) {
-                    (Some(c), Some(s)) => format!("`{}`.`{}`.`{}`", c, s, table),
-                    (None, Some(s)) => format!("`{}`.`{}`", s, table),
-                    _ => format!("`{}`", table),
+                    (Some(c), Some(s)) => format!(
+                        "{}.{}.{}",
+                        crate::db_quote_ident(c),
+                        crate::db_quote_ident(s),
+                        crate::db_quote_ident(&table)
+                    ),
+                    (None, Some(s)) => format!("{}.{}", crate::db_quote_ident(s), crate::db_quote_ident(&table)),
+                    _ => crate::db_quote_ident(&table),
                 };
                 Some(format!("SELECT * FROM {}", qualified))
             })

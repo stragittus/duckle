@@ -1796,14 +1796,16 @@ impl DuckdbEngine {
             plan::quote_ident(&spec.from_view)
         );
         let rows = self.run_rows(Some(db), &select)?;
-        if rows.is_empty() {
+        if rows.is_empty() && !(spec.truncate_first && spec.truncate_when_empty) {
             return Ok(format!("snowflake: 0 rows to insert into {}", spec.table));
         }
         // Take column order from the first row (DuckDB CLI -json output
         // preserves the SELECT order, which is the upstream view's order).
-        let cols: Vec<String> = match rows[0].as_object() {
-            Some(o) => o.keys().cloned().collect(),
-            None => return Err(EngineError::Query("snowflake: upstream rows aren't JSON objects".into())),
+        let cols: Vec<String> = match rows.first().map(JsonValue::as_object) {
+            Some(Some(o)) => o.keys().cloned().collect(),
+            Some(None) => return Err(EngineError::Query("snowflake: upstream rows aren't JSON objects".into())),
+            // No rows: here only to empty the table, below.
+            None => Vec::new(),
         };
         let schema_name = spec.schema.as_deref().unwrap_or("PUBLIC");
         let qualified = format!(
@@ -1932,6 +1934,13 @@ impl DuckdbEngine {
                 ))),
             }
         };
+
+        // No rows, and asked to empty the table for that. No table is made from
+        // no rows, so one that is not there stays so.
+        if rows.is_empty() {
+            post_stmt(format!("TRUNCATE TABLE IF EXISTS {}", qualified))?;
+            return Ok(format!("snowflake: no rows; emptied {}", spec.table));
+        }
 
         // Auto-create the target if absent (consistent with the SQL Server /
         // Oracle sinks), inferring types from the upstream view. A no-op when
@@ -2177,7 +2186,7 @@ impl DuckdbEngine {
                 plan::quote_ident(&spec.from_view)
             );
             let rows = self.run_rows(Some(db), &probe)?;
-            if rows.is_empty() {
+            if rows.is_empty() && !spec.truncate_when_empty {
                 return Ok(format!(
                     "oracle: 0 rows upstream, left {} as it was",
                     qualified
@@ -2450,8 +2459,36 @@ impl DuckdbEngine {
 
     /// Oracle source behind the `oracle` Cargo feature. Same gating
     /// model as the sink.
+    ///
+    /// Oracle refuses a read-only read begun in the second a table it reads
+    /// was given DDL, a TRUNCATE say, as it cannot tell which came first
+    /// (ORA-01466). Nothing is read by then, so the read is begun again a
+    /// moment later, when it can tell.
     #[cfg(feature = "oracle")]
     pub(crate) fn run_oracle_source(
+        &self,
+        db: &Path,
+        spec: &OracleSourceSpec,
+        direct: Option<&DirectSinkTarget>,
+    ) -> Result<String, EngineError> {
+        let mut tries = 0;
+        loop {
+            match self.read_oracle_source(db, spec, direct) {
+                Err(EngineError::Query(e))
+                    if tries < 3 && e.starts_with("oracle query:") && e.contains("ORA-01466") =>
+                {
+                    tries += 1;
+                    self.check_cancelled()?;
+                    eprintln!("[duckle:oracle] [{}] the table was changed this second; reading again", spec.node_id);
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+                r => return r,
+            }
+        }
+    }
+
+    #[cfg(feature = "oracle")]
+    fn read_oracle_source(
         &self,
         db: &Path,
         spec: &OracleSourceSpec,
@@ -9910,7 +9947,7 @@ impl DuckdbEngine {
             .arg("--out")
             .arg(&parquet_path);
         if let Some(k) = &spec.api_key {
-            cmd.arg("--api-key").arg(k);
+            cmd.env("DUCKLE_LANCE_API_KEY", k);
         }
         if let Some(r) = &spec.region {
             cmd.arg("--region").arg(r);
@@ -9991,7 +10028,7 @@ impl DuckdbEngine {
             .arg("--mode")
             .arg(&spec.mode);
         if let Some(k) = &spec.api_key {
-            cmd.arg("--api-key").arg(k);
+            cmd.env("DUCKLE_LANCE_API_KEY", k);
         }
         if let Some(r) = &spec.region {
             cmd.arg("--region").arg(r);
@@ -10001,13 +10038,19 @@ impl DuckdbEngine {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
+        struct RemoveOnDrop(std::path::PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = RemoveOnDrop(parquet_path.clone());
         let out = cmd.output().map_err(|e| {
             EngineError::Query(format!(
                 "lancedb: cannot run duckle-lance: {} (set DUCKLE_LANCE_BIN or bundle the sidecar)",
                 e
             ))
         })?;
-        let _ = std::fs::remove_file(&parquet_path);
         if !out.status.success() {
             return Err(EngineError::Query(format!(
                 "lancedb write: {}",
@@ -11608,7 +11651,7 @@ impl DuckdbEngine {
                 scope.spawn(move || loop {
                     // Stop pulling work the moment any worker has failed, so a
                     // rate-limited 500k-row job stops paying for requests.
-                    if failure.lock().unwrap().is_some() {
+                    if failure.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
                         return;
                     }
                     let i = next.fetch_add(1, Ordering::SeqCst);
@@ -11616,9 +11659,9 @@ impl DuckdbEngine {
                         return;
                     }
                     match engine.check_cancelled().and_then(|_| f(engine, i)) {
-                        Ok(v) => *slots[i].lock().unwrap() = Some(v),
+                        Ok(v) => *slots[i].lock().unwrap_or_else(|p| p.into_inner()) = Some(v),
                         Err(e) => {
-                            let mut slot = failure.lock().unwrap();
+                            let mut slot = failure.lock().unwrap_or_else(|p| p.into_inner());
                             // Report the lowest-index failure, so the message
                             // does not depend on which worker lost the race.
                             if slot.as_ref().map_or(true, |(j, _)| i < *j) {
@@ -11630,12 +11673,12 @@ impl DuckdbEngine {
                 });
             }
         });
-        if let Some((_, e)) = failure.lock().unwrap().take() {
+        if let Some((_, e)) = failure.lock().unwrap_or_else(|p| p.into_inner()).take() {
             return Err(e);
         }
         let mut out = Vec::with_capacity(n);
         for (i, slot) in slots.iter().enumerate() {
-            match slot.lock().unwrap().take() {
+            match slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
                 Some(v) => out.push(v),
                 None => {
                     return Err(EngineError::Query(format!(
@@ -15321,19 +15364,21 @@ impl DuckdbEngine {
     ) -> Result<String, EngineError> {
         let select = format!("SELECT * FROM {}", plan::quote_ident(&spec.from_view));
         let rows = self.run_rows(Some(db), &select)?;
-        if rows.is_empty() {
+        if rows.is_empty() && !(spec.mode == "truncate" && spec.truncate_when_empty) {
             return Ok(format!(
                 "sqlserver: 0 rows to insert into [{}].[{}]",
                 spec.schema, spec.table
             ));
         }
-        let cols: Vec<String> = match rows[0].as_object() {
-            Some(o) => o.keys().cloned().collect(),
-            None => {
+        let cols: Vec<String> = match rows.first().map(JsonValue::as_object) {
+            Some(Some(o)) => o.keys().cloned().collect(),
+            Some(None) => {
                 return Err(EngineError::Query(
                     "sqlserver: upstream rows aren't JSON objects".into(),
                 ));
             }
+            // No rows: here only to empty the table, below.
+            None => Vec::new(),
         };
         let qualified = format!(
             "{}.{}.{}",
@@ -15394,30 +15439,17 @@ impl DuckdbEngine {
             qualified,
             col_defs
         );
-        let key_set: std::collections::HashSet<&str> =
-            spec.upsert_keys.iter().map(|s| s.as_str()).collect();
-        let update_set = data_cols
-            .iter()
-            .filter(|c| !key_set.contains(c.as_str()))
-            .map(|c| format!("t.{q} = s.{q}", q = ss_quote_ident(c)))
-            .collect::<Vec<_>>()
-            .join(", ");
         let insert_vals = data_cols
             .iter()
             .map(|c| format!("s.{}", ss_quote_ident(c)))
             .collect::<Vec<_>>()
             .join(", ");
-        // DELETE-by-flag clause + a NULL-safe NOT-MATCHED guard so a flagged
-        // row that has no target match is skipped rather than inserted.
-        let (delete_clause, not_matched_guard) = match delete_col {
-            Some(dc) => {
-                let q = ss_quote_ident(dc);
-                let (deletes, stays) =
-                    plan::delete_flag_sql(&format!("s.{q}"), &spec.delete_value, |v| v.replace('\'', "''"));
-                (format!(" WHEN MATCHED AND {deletes} THEN DELETE"), format!(" AND {stays}"))
-            }
-            None => (String::new(), String::new()),
-        };
+        let (update_set, delete_clause, not_matched_guard) = sqlserver_merge_clauses(
+            &data_cols,
+            &spec.upsert_keys,
+            delete_col.map(|c| (c, spec.delete_value.as_str())),
+            &spec.soft_delete_columns,
+        );
         let cancel = self.cancel.clone();
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -15446,22 +15478,61 @@ impl DuckdbEngine {
                     config.encryption(tiberius::EncryptionLevel::NotSupported);
                 }
                 let mut client = tds_connect(config, CONNECT_TIMEOUT).await?;
+                // No rows, and asked to empty the table for that. No table is
+                // made from no rows, so one that is not there stays so.
+                if rows.is_empty() {
+                    client
+                        .execute(
+                            format!(
+                                "IF OBJECT_ID('{}', 'U') IS NOT NULL TRUNCATE TABLE {}",
+                                qualified.replace('\'', "''"),
+                                qualified
+                            )
+                            .as_str(),
+                            &[],
+                        )
+                        .await
+                        .map_err(|e| format!("truncate table: {}", e))?;
+                    return Ok(0);
+                }
                 // Create the table if it isn't there yet (no-op otherwise).
                 client
                     .execute(create_sql.as_str(), &[])
                     .await
                     .map_err(|e| format!("create table: {}", e))?;
                 // Truncate + insert write mode (#138): clear rows, keep the
-                // table. Non-upsert only; upsert MERGEs below.
-                if !is_upsert && spec.mode == "truncate" {
+                // table. SQL Server TRUNCATE TABLE is transactional, so wrap
+                // truncate + chunked inserts in a single transaction to avoid
+                // leaving the target empty/partial on failure or cancel.
+                let in_txn = !is_upsert && spec.mode == "truncate";
+                if in_txn {
+                    // Use simple_query (raw SQL batch) rather than execute (sp_executesql),
+                    // or SQL Server rejects BEGIN TRANSACTION with error 266.
                     client
+                        .simple_query("BEGIN TRANSACTION;")
+                        .await
+                        .map_err(|e| format!("begin transaction: {}", e))?
+                        .into_results()
+                        .await
+                        .map_err(|e| format!("begin transaction: {}", e))?;
+                    if let Err(e) = client
                         .execute(format!("TRUNCATE TABLE {}", qualified).as_str(), &[])
                         .await
-                        .map_err(|e| format!("truncate table: {}", e))?;
+                    {
+                        if let Ok(s) = client.simple_query("ROLLBACK;").await {
+                            let _ = s.into_results().await;
+                        }
+                        return Err(format!("truncate table: {}", e));
+                    }
                 }
                 let mut total = 0_usize;
                 for chunk in rows.chunks(spec.batch_size) {
                     if cancel.load(Ordering::Relaxed) {
+                        if in_txn {
+                            if let Ok(s) = client.simple_query("ROLLBACK;").await {
+                                let _ = s.into_results().await;
+                            }
+                        }
                         return Err("cancelled".to_string());
                     }
                     let values: Vec<String> = chunk
@@ -15519,11 +15590,24 @@ impl DuckdbEngine {
                             values.join(", ")
                         )
                     };
-                    client
-                        .execute(stmt, &[])
-                        .await
-                        .map_err(|e| format!("execute: {}", e))?;
+                    if let Err(e) = client.execute(stmt, &[]).await {
+                        if in_txn {
+                            if let Ok(s) = client.simple_query("ROLLBACK;").await {
+                                let _ = s.into_results().await;
+                            }
+                        }
+                        return Err(format!("execute: {}", e));
+                    }
                     total += chunk.len();
+                }
+                if in_txn {
+                    client
+                        .simple_query("COMMIT;")
+                        .await
+                        .map_err(|e| format!("commit transaction: {}", e))?
+                        .into_results()
+                        .await
+                        .map_err(|e| format!("commit transaction: {}", e))?;
                 }
                 Ok::<usize, String>(total)
             })
@@ -15589,6 +15673,10 @@ impl DuckdbEngine {
                     config.encryption(tiberius::EncryptionLevel::NotSupported);
                 }
                 let mut client = tds_connect(config, CONNECT_TIMEOUT).await?;
+                let declared = match spec.declared_types {
+                    true => Some(crate::sqlserver_cdc::declared_columns(&mut client, &spec.query).await?),
+                    false => None,
+                };
                 let mut stream = client
                     .query(&spec.query, &[])
                     .await
@@ -15625,9 +15713,24 @@ impl DuckdbEngine {
                         .map_err(|e| format!("write row: {}", e))?;
                     count += 1;
                 }
-                writer
-                    .finalize_into_table(bin, db, &spec.node_id)
-                    .map_err(|e| format!("finalize: {}", e))?;
+                match &declared {
+                    // Every column read as text, then cast as change data
+                    // capture's rows are: the same value reads the same.
+                    Some(columns) => {
+                        let names: Vec<String> =
+                            columns.iter().map(|(n, _)| format!("'{}': 'VARCHAR'", n.replace('\'', "''"))).collect();
+                        let select: Vec<String> = columns
+                            .iter()
+                            .map(|(n, ty)| {
+                                let q = plan::quote_ident(n);
+                                format!("{} AS {q}", crate::sqlserver_cdc::cdc_column(ty).replace("{c}", &q))
+                            })
+                            .collect();
+                        writer.finalize_typed(bin, db, &spec.node_id, &names.join(", "), &select.join(", ")).map(|_| ())
+                    }
+                    None => writer.finalize_into_table(bin, db, &spec.node_id),
+                }
+                .map_err(|e| format!("finalize: {}", e))?;
                 Ok::<(usize, Vec<(String, &'static str)>), String>((count, typed))
             })
             .map_err(|e| EngineError::Query(format!("sqlserver source: {}", e)))?;
@@ -15636,7 +15739,7 @@ impl DuckdbEngine {
         // one guessed from their text, which a guess got wrong (#362). CAST,
         // not TRY_CAST: the text is written above in the one shape each type
         // parses, so a value that fails is a bug to see, not a NULL to hide.
-        if count > 0 && !typed.is_empty() {
+        if count > 0 && !typed.is_empty() && !spec.declared_types {
             let replace = typed
                 .iter()
                 .map(|(name, ty)| {
@@ -15674,8 +15777,8 @@ impl DuckdbEngine {
             ));
         }
         let qualified = match &spec.database {
-            Some(d) => format!("{}.{}", db_quote_ident(d), db_quote_ident(&spec.table)),
-            None => db_quote_ident(&spec.table),
+            Some(d) => format!("{}.{}", ch_quote_ident(d), ch_quote_ident(&spec.table)),
+            None => ch_quote_ident(&spec.table),
         };
         let base = format!(
             "{}/?query={}",
@@ -18255,20 +18358,25 @@ impl DuckdbEngine {
         // Build the WHERE filter from saved state, else the configured
         // initial value (typed by probing the column), else no filter.
         let predicate = if let Some((value, ty)) = &saved {
-            Some(format!(
-                "{} > CAST('{}' AS {})",
-                col_q,
-                value.replace('\'', "''"),
-                sanitize_sql_type(ty)
-            ))
+            let ty = cast_type(ty).ok_or_else(|| {
+                EngineError::Config(format!(
+                    "incremental node '{}': the saved watermark's type is not a type name, so it was \
+                     not used. Set the watermark again, or clear it",
+                    spec.node_id
+                ))
+            })?;
+            Some(format!("{} > CAST('{}' AS {})", col_q, value.replace('\'', "''"), ty))
         } else if let Some(initial) = &spec.initial {
             match self.probe_column_type(db, &up_q, &col_q) {
-                Some(ty) => Some(format!(
-                    "{} > CAST('{}' AS {})",
-                    col_q,
-                    initial.replace('\'', "''"),
-                    sanitize_sql_type(&ty)
-                )),
+                Some(ty) => {
+                    let ty = cast_type(&ty).ok_or_else(|| {
+                        EngineError::Config(format!(
+                            "incremental node '{}': column {} is of a type an initial value cannot be cast to",
+                            spec.node_id, spec.column
+                        ))
+                    })?;
+                    Some(format!("{} > CAST('{}' AS {})", col_q, initial.replace('\'', "''"), ty))
+                }
                 // No rows to probe a type from -> nothing to load anyway.
                 None => Some(format!("{} > '{}'", col_q, initial.replace('\'', "''"))),
             }
@@ -19320,12 +19428,14 @@ impl DuckdbEngine {
             plan::quote_ident(&spec.from_view)
         );
         let rows = self.run_rows(Some(db), &select)?;
-        if rows.is_empty() {
+        if rows.is_empty() && !(spec.truncate_first && spec.truncate_when_empty) {
             return Ok(format!("databricks: 0 rows to insert into {}", spec.table));
         }
-        let cols: Vec<String> = match rows[0].as_object() {
-            Some(o) => o.keys().cloned().collect(),
-            None => return Err(EngineError::Query("databricks: upstream rows aren't JSON objects".into())),
+        let cols: Vec<String> = match rows.first().map(JsonValue::as_object) {
+            Some(Some(o)) => o.keys().cloned().collect(),
+            Some(None) => return Err(EngineError::Query("databricks: upstream rows aren't JSON objects".into())),
+            // No rows: here only to empty the table, below.
+            None => Vec::new(),
         };
         // Build the qualified target. Catalog/schema both optional;
         // Databricks accepts 2-part (schema.table) or 3-part naming
@@ -19389,76 +19499,8 @@ impl DuckdbEngine {
         let url = spec.endpoint.clone().unwrap_or_else(|| {
             format!("https://{}/api/2.0/sql/statements/", spec.workspace)
         });
-        let mut total_inserted = 0_usize;
-        for chunk in rows.chunks(spec.batch_size) {
-            self.check_cancelled()?;
-            let values: Vec<String> = chunk
-                .iter()
-                .map(|row| {
-                    let row_obj = row.as_object();
-                    let vals: Vec<String> = cols
-                        .iter()
-                        .map(|c| {
-                            let v = row_obj
-                                .and_then(|o| o.get(c))
-                                .unwrap_or(&JsonValue::Null);
-                            sql_literal(v, None, Dialect::JsonNative)
-                        })
-                        .collect();
-                    format!("({})", vals.join(", "))
-                })
-                .collect();
-            let stmt = if is_upsert {
-                let src_selects: Vec<String> = chunk
-                    .iter()
-                    .map(|row| {
-                        let obj = row.as_object();
-                        let items: Vec<String> = cols
-                            .iter()
-                            .map(|c| {
-                                let v = obj.and_then(|o| o.get(c)).unwrap_or(&JsonValue::Null);
-                                format!(
-                                    "{} AS {}",
-                                    sql_literal(v, None, Dialect::JsonNative),
-                                    db_quote_ident(c)
-                                )
-                            })
-                            .collect();
-                        format!("SELECT {}", items.join(", "))
-                    })
-                    .collect();
-                let matched = if update_set.is_empty() {
-                    String::new()
-                } else {
-                    format!(" WHEN MATCHED THEN UPDATE SET {}", update_set)
-                };
-                let on_clause = plan::merge_key_match(
-                    &spec.upsert_keys,
-                    "t",
-                    "s",
-                    db_quote_ident,
-                    |k| holds_null(chunk, k),
-                    plan::NullSafeEq::Spaceship,
-                );
-                format!(
-                    "MERGE INTO {tgt} t USING ({src}) s ON {on}{del}{matched} WHEN NOT MATCHED{guard} THEN INSERT ({cols}) VALUES ({ins})",
-                    tgt = qualified,
-                    src = src_selects.join(" UNION ALL "),
-                    cols = cols_list,
-                    on = on_clause,
-                    del = delete_clause,
-                    matched = matched,
-                    guard = not_matched_guard,
-                    ins = insert_vals,
-                )
-            } else {
-                format!(
-                    "INSERT INTO {} ({}) VALUES {}",
-                    qualified,
-                    cols_list,
-                    values.join(", ")
-                )
-            };
+        // POST one statement and wait until it has finished.
+        let post = |stmt: String| -> Result<(), EngineError> {
             let mut body_obj = serde_json::Map::new();
             body_obj.insert("statement".into(), JsonValue::String(stmt));
             body_obj.insert(
@@ -19531,7 +19573,6 @@ impl DuckdbEngine {
                             )));
                         }
                     }
-                    total_inserted += chunk.len();
                 }
                 Err(ureq::Error::Status(code, response)) => {
                     let body = response.into_string().unwrap_or_default();
@@ -19549,6 +19590,86 @@ impl DuckdbEngine {
                     )));
                 }
             }
+            Ok(())
+        };
+        // "truncate": empty the table first, so it holds this run's rows and
+        // nothing older. Past the check for rows above, so a run that produced
+        // nothing leaves it as it was, unless asked to empty it for that.
+        if spec.truncate_first {
+            post(format!("TRUNCATE TABLE {}", qualified))?;
+        }
+        let mut total_inserted = 0_usize;
+        for chunk in rows.chunks(spec.batch_size) {
+            self.check_cancelled()?;
+            let values: Vec<String> = chunk
+                .iter()
+                .map(|row| {
+                    let row_obj = row.as_object();
+                    let vals: Vec<String> = cols
+                        .iter()
+                        .map(|c| {
+                            let v = row_obj
+                                .and_then(|o| o.get(c))
+                                .unwrap_or(&JsonValue::Null);
+                            sql_literal(v, None, Dialect::JsonNative)
+                        })
+                        .collect();
+                    format!("({})", vals.join(", "))
+                })
+                .collect();
+            let stmt = if is_upsert {
+                let src_selects: Vec<String> = chunk
+                    .iter()
+                    .map(|row| {
+                        let obj = row.as_object();
+                        let items: Vec<String> = cols
+                            .iter()
+                            .map(|c| {
+                                let v = obj.and_then(|o| o.get(c)).unwrap_or(&JsonValue::Null);
+                                format!(
+                                    "{} AS {}",
+                                    sql_literal(v, None, Dialect::JsonNative),
+                                    db_quote_ident(c)
+                                )
+                            })
+                            .collect();
+                        format!("SELECT {}", items.join(", "))
+                    })
+                    .collect();
+                let matched = if update_set.is_empty() {
+                    String::new()
+                } else {
+                    format!(" WHEN MATCHED THEN UPDATE SET {}", update_set)
+                };
+                let on_clause = plan::merge_key_match(
+                    &spec.upsert_keys,
+                    "t",
+                    "s",
+                    db_quote_ident,
+                    |k| holds_null(chunk, k),
+                    plan::NullSafeEq::Spaceship,
+                );
+                format!(
+                    "MERGE INTO {tgt} t USING ({src}) s ON {on}{del}{matched} WHEN NOT MATCHED{guard} THEN INSERT ({cols}) VALUES ({ins})",
+                    tgt = qualified,
+                    src = src_selects.join(" UNION ALL "),
+                    cols = cols_list,
+                    on = on_clause,
+                    del = delete_clause,
+                    matched = matched,
+                    guard = not_matched_guard,
+                    ins = insert_vals,
+                )
+            } else {
+                format!(
+                    "INSERT INTO {} ({}) VALUES {}",
+                    qualified,
+                    cols_list,
+                    values.join(", ")
+                )
+            };
+            post(stmt)?;
+            total_inserted += chunk.len();
         }
         Ok(format!(
             "databricks: inserted {} rows into {}",
@@ -22085,6 +22206,12 @@ fn create_access_file(path: &str) -> Result<(), EngineError> {
     };
     const ODBC_ADD_DSN: u16 = 1;
     let native = path.replace('/', "\\");
+    if native.contains('\0') || native.contains('"') {
+        return Err(EngineError::Query(format!(
+            "access: refusing to create {}: path contains unsupported quote or NUL character",
+            path
+        )));
+    }
     if let Some(parent) = Path::new(&native).parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| EngineError::Query(format!("access: create {}: {}", parent.display(), e)))?;
@@ -22108,7 +22235,8 @@ fn create_access_file(path: &str) -> Result<(), EngineError> {
     let mut message = [0u16; 512];
     // SAFETY: the buffer and its length agree, and the out-pointers are live.
     let rc = unsafe { installer_error(1, &mut code, message.as_mut_ptr(), message.len() as u16, &mut len) };
-    let why = if rc >= 0 {
+    // SQL_SUCCESS = 0, SQL_SUCCESS_WITH_INFO = 1; SQL_NO_DATA = 100 has no message.
+    let why = if rc == 0 || rc == 1 {
         String::from_utf16_lossy(&message[..(len as usize).min(message.len())])
     } else {
         "the driver gave no reason".to_string()
@@ -22281,38 +22409,15 @@ const UNNAMED_RUN_FOLDER: &str = "pipeline";
 /// inspects is what will actually execute. A second implementation here would
 /// be a check of something nobody runs.
 ///
-/// Workspace context variables are merged in first and the caller's
-/// substitutions win on a collision, so a per-row `${ITER_ITEM_*}` beats a
-/// workspace-wide value of the same name.
+/// The caller's substitutions win over a workspace context variable of the same
+/// name, so a per-row `${ITER_ITEM_*}` beats a workspace-wide value. They come
+/// from data, so each goes in by where it lands, and one that would act as more
+/// than a value there is refused ([`crate::context::substitute_child_vars`]).
 pub(crate) fn substitute_into_child(
     content: &str,
     subs: &std::collections::HashMap<String, String>,
-) -> String {
-    let mut merged = workspace_context_vars();
-    for (k, v) in subs {
-        merged.insert(k.clone(), v.clone());
-    }
-    let mut content = content.to_string();
-    for (key, val) in &merged {
-        let placeholder = format!("${{{}}}", key);
-        if content.contains(&placeholder) {
-            // JSON-escape the value before substitution so embedded quotes /
-            // backslashes don't break parsing.
-            let escaped: String = val
-                .chars()
-                .flat_map(|c| match c {
-                    '"' => vec!['\\', '"'],
-                    '\\' => vec!['\\', '\\'],
-                    '\n' => vec!['\\', 'n'],
-                    '\r' => vec!['\\', 'r'],
-                    '\t' => vec!['\\', 't'],
-                    c => vec![c],
-                })
-                .collect();
-            content = content.replace(&placeholder, &escaped);
-        }
-    }
-    content
+) -> Result<String, String> {
+    crate::context::substitute_child_vars(content, &workspace_context_vars(), subs)
 }
 
 /// Read a pipeline that runs inside another, the way every such pipeline is
@@ -22338,7 +22443,8 @@ pub(crate) fn load_child_pipeline(
     // it reaches the engine, but a child read raw from disk here is not, so
     // its context placeholders would otherwise pass through literally. Per-
     // row ITER substitutions win on any key collision.
-    let content = substitute_into_child(&content, subs);
+    let content = substitute_into_child(&content, subs)
+        .map_err(|e| EngineError::Config(format!("sub-pipeline '{}': {}", reference, e)))?;
     let mut doc: plan::PipelineDoc = serde_json::from_str(strip_bom(&content)).map_err(|e| {
         EngineError::Config(format!("sub-pipeline: parse '{}': {}", reference, e))
     })?;
@@ -22929,20 +23035,17 @@ fn read_snapshot_state(path: &std::path::PathBuf) -> Option<u64> {
         .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse::<u64>().ok())))
 }
 
-/// Keep a DuckDB type name safe to splice into a CAST. typeof() output is
-/// engine-controlled, but we still strip anything outside the characters a
-/// type name uses (e.g. `DECIMAL(18,3)`, `TIMESTAMP WITH TIME ZONE`).
-fn sanitize_sql_type(ty: &str) -> String {
-    let cleaned: String = ty
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '(' | ')' | ','))
-        .collect();
-    let cleaned = cleaned.trim().to_string();
-    if cleaned.is_empty() {
-        "VARCHAR".to_string()
-    } else {
-        cleaned
+/// A watermark type to splice into `CAST(... AS <type>)`, or None when it is
+/// not a type name. Refused rather than cleaned up: a saved type can be set by
+/// hand, and SQL with some characters stripped out is still SQL (GHSA-5c3q-5rj8-39vj).
+/// typeof() output is checked the same way rather than trusted. Blank reads as
+/// VARCHAR, as it always has.
+fn cast_type(ty: &str) -> Option<String> {
+    let ty = ty.trim();
+    if ty.is_empty() {
+        return Some("VARCHAR".to_string());
     }
+    crate::watermark::is_type_name(ty).then(|| ty.to_string())
 }
 
 /// Filesystem-safe single path segment (mirrors the run-log folder rule).
@@ -22974,6 +23077,76 @@ pub(crate) fn sanitize_path_segment(name: &str) -> String {
 /// NULL, so it counts as one). Decides which keys a MERGE matches null-safely (#414).
 fn holds_null(rows: &[JsonValue], column: &str) -> bool {
     rows.iter().any(|r| r.get(column).map_or(true, JsonValue::is_null))
+}
+
+/// A SQL Server upsert MERGE's write clauses: the SET list of its matched
+/// UPDATE, the clause that removes a row flagged for delete, and a NOT MATCHED
+/// guard so a flagged row that has no target match is skipped rather than
+/// inserted.
+fn sqlserver_merge_clauses(
+    data_cols: &[&String],
+    keys: &[String],
+    delete: Option<(&str, &str)>,
+    soft: &[String],
+) -> (String, String, String) {
+    let flag = delete.map(|(dc, value)| {
+        plan::delete_flag_sql(&format!("s.{}", ss_quote_ident(dc)), value, |v| v.replace('\'', "''"))
+    });
+    // Keeping deleted rows: SQL Server allows only one matched UPDATE, so a
+    // flagged row keeps each value through a CASE and sets only the
+    // soft-delete columns.
+    let keep = flag.as_ref().filter(|_| !soft.is_empty()).map(|(deletes, _)| deletes);
+    let update_set = data_cols
+        .iter()
+        .filter(|c| !keys.iter().any(|k| k == c.as_str()))
+        .map(|c| {
+            let q = ss_quote_ident(c);
+            match keep {
+                Some(deletes) if !soft.iter().any(|s| s == c.as_str()) => {
+                    format!("t.{q} = CASE WHEN {deletes} THEN t.{q} ELSE s.{q} END")
+                }
+                _ => format!("t.{q} = s.{q}"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (delete_clause, not_matched_guard) = match &flag {
+        Some((deletes, stays)) if keep.is_none() => {
+            (format!(" WHEN MATCHED AND {deletes} THEN DELETE"), format!(" AND {stays}"))
+        }
+        Some((_, stays)) => (String::new(), format!(" AND {stays}")),
+        None => (String::new(), String::new()),
+    };
+    (update_set, delete_clause, not_matched_guard)
+}
+
+#[cfg(test)]
+mod sqlserver_merge_tests {
+    use super::*;
+
+    /// Keeping deleted rows: SQL Server takes one matched UPDATE, so a flagged
+    /// row keeps every value through a CASE and sets only the soft-delete
+    /// columns, and nothing is deleted.
+    #[test]
+    fn a_soft_delete_keeps_the_row_and_sets_only_the_flag_columns() {
+        let cols: Vec<String> = ["id", "name", "deleted", "deleted_at"].iter().map(|s| s.to_string()).collect();
+        let data: Vec<&String> = cols.iter().collect();
+        let key = vec!["id".to_string()];
+        let soft = vec!["deleted".to_string(), "deleted_at".to_string()];
+        let (set, removes, guard) = sqlserver_merge_clauses(&data, &key, Some(("op", "delete")), &soft);
+        assert_eq!(
+            set,
+            "t.[name] = CASE WHEN s.[op] IN ('delete', 'deleted') THEN t.[name] ELSE s.[name] END, \
+             t.[deleted] = s.[deleted], t.[deleted_at] = s.[deleted_at]"
+        );
+        assert_eq!(removes, "");
+        assert_eq!(guard, " AND (s.[op] IS NULL OR s.[op] NOT IN ('delete', 'deleted'))");
+
+        // Without them a flagged row is deleted.
+        let (set, removes, _) = sqlserver_merge_clauses(&data, &key, Some(("op", "delete")), &[]);
+        assert_eq!(set, "t.[name] = s.[name], t.[deleted] = s.[deleted], t.[deleted_at] = s.[deleted_at]");
+        assert_eq!(removes, " WHEN MATCHED AND s.[op] IN ('delete', 'deleted') THEN DELETE");
+    }
 }
 
 fn snowflake_body_error(body: &str) -> Option<String> {
@@ -23630,7 +23803,7 @@ fn with_deadline<T: Send + 'static>(
 /// that would otherwise hang forever, and not worth taking to cover the five
 /// lines below on a machine that has no Oracle client to begin with.
 #[cfg(feature = "oracle")]
-fn oracle_connect_bounded(
+pub(crate) fn oracle_connect_bounded(
     user: &str,
     password: &str,
     connect: &str,

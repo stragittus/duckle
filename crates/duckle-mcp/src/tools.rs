@@ -326,7 +326,7 @@ pub fn list_tools() -> Value {
                 "workspace": { "type": "string" }
             }, "required": ["workspace"] })),
         tool("replication_list",
-            "List the workspace's Duckle Replication tasks. Each keeps tables in other databases (PostgreSQL, MySQL, SQL Server, Oracle, Snowflake, Databricks, DuckDB, SQLite) in step with a PostgreSQL source by reading its change log. For each: running or stopped, how far capture has read, the log the source keeps for it, and every target's backlog, latency and error.",
+            "List the workspace's Duckle Replication tasks. Each keeps tables in other databases (PostgreSQL, MySQL, SQL Server, Oracle, Snowflake, Databricks, DuckDB, SQLite) in step with a PostgreSQL, MySQL, SQL Server or Oracle source by reading its change log. For each: running or stopped, how far capture has read, the log not yet read, and every target's backlog, latency and error.",
             json!({ "type": "object", "properties": {
                 "workspace": { "type": "string", "description": "Workspace folder" }
             }, "required": ["workspace"] })),
@@ -344,13 +344,13 @@ pub fn list_tools() -> Value {
                 "limit": { "type": "integer", "description": "Most recent events to return. Default 50." }
             }, "required": ["workspace", "task"] })),
         tool("replication_save",
-            "Create or replace a replication task definition, written to replications/<name>.json. Shape: { name, description?, source: { componentId: 'src.postgres', properties: { connectionRef or host/port/database/user/password }, tables: ['schema.table', ...] }, targets: [ { name, componentId: 'snk.postgres' | 'snk.mysql' | 'snk.sqlserver' | 'snk.oracle' | 'snk.snowflake' | 'snk.databricks' | 'snk.duckdb' | 'snk.sqlite', properties, schema?, mode?: 'mirror' | 'history', initialLoad?: 'overwrite' | 'truncate' | 'none' } ], options?: { maxBatchChanges, idleMs, retainHours, maxLagMb } }. Refused when it has errors; warnings are returned. Put credentials in a saved connection (connectionRef) or ${ENV:KEY}, never a literal password. A running task takes the new definition between batches.",
+            "Create or replace a replication task definition, written to replications/<name>.json. Shape: { name, description?, source: { componentId: 'src.postgres' | 'src.mysql' | 'src.sqlserver' | 'src.oracle', properties: { connectionRef or host/port/database/user/password, or for Oracle connect/user/password }, tables: ['schema.table', ...] (a MySQL table is 'database.table'; a SQL Server table names its schema, such as 'dbo.orders'; an Oracle table names the user that owns it, such as 'HR.ORDERS') }, targets: [ { name, componentId: 'snk.postgres' | 'snk.mysql' | 'snk.sqlserver' | 'snk.oracle' | 'snk.snowflake' | 'snk.databricks' | 'snk.duckdb' | 'snk.sqlite', properties, schema?, mode?: 'mirror' | 'history', initialLoad?: 'overwrite' | 'truncate' | 'none', softDelete?: true on a mirror to keep a row the source deletes, marked in _duckle_deleted with when it was deleted in _duckle_deleted_at (snk.postgres, snk.mysql, snk.sqlserver, snk.duckdb or snk.sqlite), site?: a site name for a target applied in another region, by a runner started there with DUCKLE_REPLICATION_SITE set to it } ], options?: { maxBatchChanges, idleMs, retainHours, maxLagMb }, store?: { url: 's3://bucket/prefix' | 'gs://...' | 'az://...' | a folder every site reaches, storageOptions?: the store's own option names such as aws_region or aws_access_key_id, with ${ENV:KEY} for secrets } (needed when a target has a site) }. Refused when it has errors; warnings are returned. Put credentials in a saved connection (connectionRef) or ${ENV:KEY}, never a literal password. A running task takes the new definition between batches.",
             json!({ "type": "object", "properties": {
                 "workspace": { "type": "string" },
                 "definition": { "type": "object", "description": "The task definition" }
             }, "required": ["workspace", "definition"] })),
         tool("replication_validate",
-            "Check a replication task without changing anything: the definition, and at the source that logical decoding is on (wal_level=logical), every table exists and can be published without breaking UPDATE or DELETE in the source application, and a replication slot is free. Needs the duckle-runner binary.",
+            "Check a replication task without changing anything: the definition, and at the source that its change log can be read (PostgreSQL: wal_level=logical, every table can be published without breaking UPDATE or DELETE in the source application, and a replication slot is free; MySQL: binlog_format ROW and binlog_row_image FULL; SQL Server: change data capture on for the database and every table), and every table exists with a key a mirror can match rows on. Needs the duckle-runner binary.",
             json!({ "type": "object", "properties": {
                 "workspace": { "type": "string" },
                 "task": { "type": "string" }
@@ -382,15 +382,32 @@ pub fn list_tools() -> Value {
                 "task": { "type": "string" },
                 "table": { "type": "string", "description": "schema.table. Default: every table." }
             }, "required": ["workspace", "task"] })),
+        tool("replication_verify",
+            "Compare every row of each table at the source and on each target here, by key, and count the rows each target is missing, has extra, or holds different, with a few of their keys. While the task runs, rows that differed because a change was still on its way are looked at again once it catches up, and only those that stay different are counted (confirmed: true). The keys found are kept for replication_repair. Needs the duckle-runner binary.",
+            json!({ "type": "object", "properties": {
+                "workspace": { "type": "string" },
+                "task": { "type": "string" },
+                "table": { "type": "string", "description": "schema.table. Default: every table." },
+                "target": { "type": "string", "description": "Target name. Default: every target applied here." },
+                "wait": { "type": "integer", "description": "Seconds to wait, at most, for a running task to catch up before looking again. Default 60, at most 600." }
+            }, "required": ["workspace", "task"] })),
+        tool("replication_repair",
+            "Put right the rows the last replication_verify found different in a table: between batches, the task rewrites them from the source as it is then and deletes those the source no longer has, writing no other row. Run replication_verify first; a stopped task does it when it next runs.",
+            json!({ "type": "object", "properties": {
+                "workspace": { "type": "string" },
+                "task": { "type": "string" },
+                "table": { "type": "string", "description": "schema.table" },
+                "target": { "type": "string", "description": "Target name. Default: every target the verify found rows on." }
+            }, "required": ["workspace", "task", "table"] })),
         tool("replication_reset",
-            "DESTRUCTIVE. Forget everything a replication task captured, drop its replication slot, and copy every table afresh on its next start. Refused while it runs. Pass confirm: true only when the user asked for it.",
+            "DESTRUCTIVE. Forget everything a replication task captured, drop its replication slot (PostgreSQL), and copy every table afresh on its next start. Refused while it runs. Pass confirm: true only when the user asked for it.",
             json!({ "type": "object", "properties": {
                 "workspace": { "type": "string" },
                 "task": { "type": "string" },
                 "confirm": { "type": "boolean" }
             }, "required": ["workspace", "task", "confirm"] })),
         tool("replication_remove",
-            "DESTRUCTIVE. Drop a replication task's slot and publication at the source and everything it kept here; with keepDefinition the definition file stays. Target tables are left as they are. Refused while it runs. Pass confirm: true only when the user asked for it.",
+            "DESTRUCTIVE. Drop what a replication task made at the source (a PostgreSQL slot and publication) and everything it kept here; with keepDefinition the definition file stays. Target tables are left as they are. Refused while it runs. Pass confirm: true only when the user asked for it.",
             json!({ "type": "object", "properties": {
                 "workspace": { "type": "string" },
                 "task": { "type": "string" },
@@ -459,6 +476,8 @@ pub fn call_tool(params: Value) -> Result<Value, (i64, String)> {
         "replication_stop" => t_replication_stop(&args),
         "replication_reload" => t_replication_reload(&args),
         "replication_compare" => t_replication_runner(&args, "compare", &["table"]),
+        "replication_verify" => t_replication_verify(&args),
+        "replication_repair" => t_replication_repair(&args),
         "replication_reset" => t_replication_destroy(&args, "reset"),
         "replication_remove" => t_replication_destroy(&args, "remove"),
         "baseline_list" => t_baseline_list(&args),
@@ -1282,8 +1301,25 @@ fn deep_merge(base: &mut Value, patch: &Value) {
     }
 }
 
+fn ensure_within_workspace_pipelines(workspace: &str, path: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    let ws_pipes = std::path::Path::new(workspace).join("pipelines");
+    let canon_pipes = ws_pipes
+        .canonicalize()
+        .map_err(|e| format!("workspace pipelines dir unavailable: {e}"))?;
+    let canon_path = path
+        .canonicalize()
+        .map_err(|e| format!("resolve {}: {e}", path.display()))?;
+    if !canon_path.starts_with(&canon_pipes) {
+        return Err(format!(
+            "path '{}' is outside workspace pipelines directory",
+            path.display()
+        ));
+    }
+    Ok(canon_path)
+}
+
 fn t_update_pipeline(args: &Value) -> Result<Value, String> {
-    let _workspace = call_workspace(args);
+    let _call_ws = call_workspace(args);
     let patch = args
         .get("patch")
         .filter(|v| v.is_object())
@@ -1293,7 +1329,12 @@ fn t_update_pipeline(args: &Value) -> Result<Value, String> {
     let workspace = arg_str(args, "workspace");
     let id = arg_str(args, "id");
     let path: std::path::PathBuf = if let Some(p) = arg_str(args, "path") {
-        std::path::PathBuf::from(p)
+        let candidate = std::path::PathBuf::from(p);
+        if let Some(ws) = workspace {
+            ensure_within_workspace_pipelines(ws, &candidate)?
+        } else {
+            candidate
+        }
     } else if let (Some(ws), Some(id)) = (workspace, id) {
         std::path::Path::new(ws).join("pipelines").join(format!("{}.json", plain_id(id)?))
     } else {
@@ -1730,7 +1771,14 @@ fn t_list_pipelines(args: &Value) -> Result<Value, String> {
 
 fn t_read_pipeline(args: &Value) -> Result<Value, String> {
     let path = arg_str(args, "path").ok_or("missing 'path'")?;
-    let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    let candidate = std::path::PathBuf::from(path);
+    let _call_ws = call_workspace(args);
+    let resolved = if let Some(ws) = arg_str(args, "workspace") {
+        ensure_within_workspace_pipelines(ws, &candidate)?
+    } else {
+        candidate
+    };
+    let text = std::fs::read_to_string(&resolved).map_err(|e| format!("read {path}: {e}"))?;
     let mut v: Value =
         serde_json::from_str(strip_bom(&text)).map_err(|e| format!("parse {path}: {e}"))?;
     mask_pipeline_secrets(&mut v);
@@ -1907,6 +1955,20 @@ fn t_replication_reload(args: &Value) -> Result<Value, String> {
     Ok(json!({ "task": task, "table": table, "target": target, "reloadRequested": true }))
 }
 
+fn t_replication_verify(args: &Value) -> Result<Value, String> {
+    let wait = args.get("wait").and_then(|v| v.as_u64()).map(|n| n.min(600).to_string());
+    let extra: Vec<&str> = wait.as_deref().map(|w| vec!["--wait", w]).unwrap_or_default();
+    t_replication_runner_with(args, "verify", &["table", "target"], &extra)
+}
+
+fn t_replication_repair(args: &Value) -> Result<Value, String> {
+    let (ws, task) = replication_target(args)?;
+    let table = arg_str(args, "table").ok_or("missing 'table' (schema.table)")?;
+    let target = arg_str(args, "target");
+    let targets = duckle_duckdb_engine::replication::request_repair(&ws, &task, table, target, &actor())?;
+    Ok(json!({ "task": task, "table": table, "targets": targets, "repairRequested": true }))
+}
+
 fn t_replication_destroy(args: &Value, verb: &str) -> Result<Value, String> {
     if args.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
         return Err(format!(
@@ -2000,12 +2062,11 @@ fn t_build_pipeline(args: &Value) -> Result<Value, String> {
     )?;
 
     // Synthesize the minimal workspace layout `duckle-runner build` understands.
-    let ws = std::env::temp_dir().join(format!(
-        "duckle-mcp-build-{}-{}",
-        sanitize_filename(&name),
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&ws);
+    let tmp = tempfile::Builder::new()
+        .prefix("duckle-mcp-build-")
+        .tempdir()
+        .map_err(|e| format!("tempdir: {e}"))?;
+    let ws = tmp.path();
     std::fs::create_dir_all(ws.join("pipelines")).map_err(|e| format!("mkdir: {e}"))?;
     let pid = "p1";
     let repo = json!([{ "id": pid, "name": name, "type": "pipeline" }]);
@@ -2039,7 +2100,7 @@ fn t_build_pipeline(args: &Value) -> Result<Value, String> {
         cmd.arg("--duckdb").arg(d);
     }
     let output = cmd.output().map_err(|e| format!("spawn duckle-runner: {e}"))?;
-    let _ = std::fs::remove_dir_all(&ws);
+    drop(tmp);
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();

@@ -86,6 +86,12 @@ pub struct CaptureState {
     pub lag_bytes: u64,
     #[serde(default)]
     pub tables: BTreeMap<String, TableShape>,
+    /// The capture instance each SQL Server table is read from.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub instances: BTreeMap<String, String>,
+    /// Where the task stands in the store it shares with other sites.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<Shared>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at: Option<String>,
 }
@@ -100,6 +106,36 @@ pub fn read_capture(workspace: &Path, task: &str) -> CaptureState {
 
 pub fn write_capture(workspace: &Path, task: &str, state: &CaptureState) -> Result<(), String> {
     write_json(&capture_path(workspace, task), state)
+}
+
+/// Where a task stands in the store it shares with other sites.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Shared {
+    /// Begun when the task first puts its batches in the store, and again
+    /// after a reset.
+    pub generation: String,
+    /// The oldest batch still in the store.
+    pub first_seq: u64,
+    /// Every batch up to this one is in the store.
+    pub put_seq: u64,
+}
+
+/// The site a workspace runs a task at, kept from the first time it runs one
+/// with a store: none where the source is read.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Site {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+}
+
+pub fn read_site(workspace: &Path, task: &str) -> Option<Site> {
+    read_json(&runtime_dir(workspace, task).join("site.json"))
+}
+
+pub fn write_site(workspace: &Path, task: &str, site: &Site) -> Result<(), String> {
+    write_json(&runtime_dir(workspace, task).join("site.json"), site)
 }
 
 /// Where one table stands on one target.
@@ -136,6 +172,11 @@ pub struct TableProgress {
     /// source is noticed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub columns: Vec<String>,
+    /// When a reload asked for this copy, which a target that held the rows
+    /// when it started (`initialLoad` `none`) is given too. A history target
+    /// names the copy it adds by it, so a copy tried again writes the same rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reload_at: Option<String>,
 }
 
 /// What one target has applied.
@@ -199,6 +240,18 @@ pub struct ReloadRequest {
     pub requested_by: String,
 }
 
+/// A request to put right, on one target, the rows of a table that the last
+/// verify there found different.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairRequest {
+    /// `schema.table`.
+    pub table: String,
+    pub target: String,
+    pub requested_at: String,
+    pub requested_by: String,
+}
+
 /// What surfaces ask a running task to do. The task reads it between batches.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
@@ -206,6 +259,8 @@ pub struct Control {
     pub desired: Desired,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reload: Vec<ReloadRequest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub repair: Vec<RepairRequest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub changed_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -253,6 +308,10 @@ pub struct Heartbeat {
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// When the last pass that found nothing left to do began: every change
+    /// made before then had reached each target here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caught_up_since: Option<String>,
 }
 
 pub fn heartbeat_path(workspace: &Path, task: &str) -> PathBuf {

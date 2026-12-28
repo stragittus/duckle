@@ -161,6 +161,7 @@ impl Stage {
                 "replication_start",
                 "replication_events",
                 "replication_compare",
+                "replication_verify",
             ],
             Stage::Repair => &[
                 "replication_status",
@@ -170,6 +171,8 @@ impl Stage {
                 "replication_validate",
                 "replication_stop",
                 "replication_start",
+                "replication_verify",
+                "replication_repair",
                 "replication_reload",
                 "replication_reset",
             ],
@@ -260,9 +263,10 @@ impl Stage {
                 "Find what the goal needs and describe it exactly. If the task is already there, \
                  read it with replication_status and what happened to it with replication_events. \
                  List the saved connections with list_connections and name the one for the source \
-                 database and for each target. Give the source tables as schema.table, as the goal \
-                 or the task names them. Say plainly what is missing: no saved connection for a \
-                 database, a source that is not PostgreSQL, a target the goal leaves unclear. \
+                 database and for each target. Give the source tables as schema.table (a MySQL \
+                 table as database.table), as the goal or the task names them. Say plainly what is \
+                 missing: no saved connection for a database, a source that is not PostgreSQL, \
+                 MySQL or SQL Server, a target the goal leaves unclear. \
                  Change nothing."
             }
             Stage::Design => {
@@ -270,7 +274,8 @@ impl Stage {
                  target's sink with get_component_schema and use only the property keys it lists, \
                  with connectionRef for a saved connection. For each target give a short name, the \
                  sink's component id, its properties, its mode (mirror keeps the same rows as the \
-                 source; history keeps every change as a row of its own) and its initialLoad \
+                 source; history keeps every change as a row of its own), softDelete true on a \
+                 mirror when a row the source deletes must stay, marked, and its initialLoad \
                  (overwrite creates each table from a fresh copy; truncate keeps the target's own \
                  table definition; none when the target already holds the rows). If the task is \
                  already there, change only what the goal asks for. Hand off the whole definition \
@@ -289,18 +294,23 @@ impl Stage {
                  task with replication_start unless it is running: it copies each table once, then \
                  applies every change as it is committed. Read replication_status again until every \
                  table on every target is ready or a target reports an error, then count rows at \
-                 the source and on each target with replication_compare. Hand off with verdict \
-                 \"pass\" only if every table is ready on every target, no target reports an \
-                 error, and any difference compare finds is one batches still waiting explain. \
-                 Otherwise give verdict \"fail\" and list each problem: the table, the target, \
-                 what was expected and what came back. Leave the task running."
+                 the source and on each target with replication_compare, and compare the rows \
+                 themselves with replication_verify. Hand off with verdict \"pass\" only if every \
+                 table is ready on every target, no target reports an error, any difference \
+                 compare finds is one batches still waiting explain, and verify finds no row \
+                 missing, extra or different. Otherwise give verdict \"fail\" and list each \
+                 problem: the table, the target, what was expected and what came back, and the \
+                 keys verify shows. Leave the task running."
             }
             Stage::Repair => {
                 "The tests reported problems. Find each cause with replication_status and \
                  replication_events. Fix the definition with replication_save; a running task takes \
-                 it between batches. Copy one table again with replication_reload when its copy is \
-                 wrong. Stop the task with replication_stop and start it again with \
-                 replication_start when it must start over from where it stopped. The person who \
+                 it between batches. When replication_verify finds rows that differ, put just \
+                 those right with replication_repair: the task rewrites them from the source \
+                 between batches, then verify again. Copy a whole table again with \
+                 replication_reload when most of its copy is wrong. Stop the task with \
+                 replication_stop and start it again with replication_start when it must start \
+                 over from where it stopped. The person who \
                  set the goal lets you reset the task with replication_reset (confirm: true) only \
                  when nothing else can recover it, such as a slot that lost its log: a reset \
                  forgets everything captured and copies every table again, and the task must be \
@@ -1433,7 +1443,7 @@ fn system_prompt(a: &AgentSpec, ctx: &Ctx) -> String {
 fn replication_prompt(a: &AgentSpec, ctx: &Ctx) -> String {
     let format = match a.stage {
         Stage::Design | Stage::Build | Stage::Repair => {
-            "\n\nDefinition format: {\"name\": \"...\", \"source\": {\"componentId\": \"src.postgres\", \
+            "\n\nDefinition format: {\"name\": \"...\", \"source\": {\"componentId\": \"src.postgres\" (or \"src.mysql\", \"src.sqlserver\", \"src.oracle\"), \
              \"properties\": {\"connectionRef\": \"<saved connection>\"}, \"tables\": [\"schema.table\"]}, \
              \"targets\": [{\"name\": \"eu\", \"componentId\": \"snk.postgres\", \"properties\": {...}, \
              \"mode\": \"mirror\", \"initialLoad\": \"overwrite\"}]}. The swarm sets the name to the task's."
@@ -1456,7 +1466,7 @@ fn replication_prompt(a: &AgentSpec, ctx: &Ctx) -> String {
          on: Discover finds the source, its tables and where they should go, Design plans the \
          task, Build saves and checks it, Test starts it and checks every table arrives, Repair \
          fixes what the tests found, and Review reports to the person. A replication task reads \
-         a PostgreSQL database's change log and keeps the same tables in other databases in step \
+         a PostgreSQL, MySQL or SQL Server database's change log and keeps the same tables in other databases in step \
          with it, change by change.\n\n\
          The crew: {crew}.\n\n\
          This run:\n\
@@ -1775,16 +1785,35 @@ mod tests {
     }
 
     fn workspace() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "duckle-swarm-test-{}-{}",
-            std::process::id(),
+        workspace_at(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+        )
+    }
+
+    /// A folder for one test, its own even when the clock reads the same for
+    /// two: macOS reads it to the microsecond, and two tests started in the
+    /// same one shared a folder until the first to finish deleted it.
+    fn workspace_at(nanos: u128) -> PathBuf {
+        static MADE: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "duckle-swarm-test-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            MADE.fetch_add(1, Ordering::SeqCst)
         ));
         std::fs::create_dir_all(dir.join("pipelines")).unwrap();
         dir
+    }
+
+    #[test]
+    fn two_tests_started_in_the_same_microsecond_get_a_folder_each() {
+        let (a, b) = (workspace_at(7), workspace_at(7));
+        assert_ne!(a, b);
+        let _ = std::fs::remove_dir_all(a);
+        let _ = std::fs::remove_dir_all(b);
     }
 
     fn custom(id: &str, name: &str, stage: Stage, brief: &str) -> AgentSpec {
@@ -2857,6 +2886,7 @@ mod tests {
                     vec![
                         ("replication_start", json!({ "task": "payroll" })),
                         ("replication_compare", json!({})),
+                        ("replication_verify", json!({ "task": "payroll", "wait": 5 })),
                     ],
                 ),
                 ("Tester", "", vec![verdict("every table ready, counts match", "pass")]),
@@ -2880,7 +2910,7 @@ mod tests {
         assert_eq!(done["taskWritten"], json!(true));
 
         let ws_text = ws.to_string_lossy().to_string();
-        assert_eq!(calls.len(), 6, "{calls:?}");
+        assert_eq!(calls.len(), 7, "{calls:?}");
         for (name, args, by) in &calls {
             assert_eq!(args["workspace"], json!(ws_text), "{name} reached another workspace");
             if name != "replication_list" && name != "replication_save" {
